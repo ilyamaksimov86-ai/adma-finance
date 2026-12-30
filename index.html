@@ -6,11 +6,11 @@
   <link rel="manifest" href="manifest.webmanifest">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="ADMA Finance">
-  <meta name="theme-color" content="#f8fafc">
+  <meta name="theme-color" content="#f5f6fd">
   <title>ADMA Finance</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="styles.css?v=29">
-  <link rel="stylesheet" href="design-system.css?v=34">
+  <link rel="stylesheet" href="design-system.css?v=35">
 </head>
 <body data-locked="loading">
   <header class="topbar">
@@ -23,13 +23,13 @@
     <aside class="sidebar">
       <div class="sidebar-label">РАБОЧЕЕ ПРОСТРАНСТВО</div>
       <nav class="side-nav">
-        <button class="side-tab active" data-side-tab="home"><span>⌂</span><b>Главная</b></button>
-        <button class="side-tab" data-side-tab="projects"><span>▦</span><b>Объекты</b><em id="sideProjectCount">0</em></button>
-        <button class="side-tab" data-side-tab="finance"><span>₽</span><b>Финансы</b></button>
-        <button class="side-tab" data-side-tab="leads"><span>◇</span><b>Заявки</b></button>
-        <button class="side-tab" data-side-tab="designers"><span>✦</span><b>Дизайнеры</b></button>
-        <button class="side-tab" data-side-tab="masters"><span>◎</span><b>Мастера</b></button>
-        <button class="side-tab" data-side-tab="knowledge"><span>▤</span><b>База знаний</b></button>
+        <button class="side-tab active" data-side-tab="home"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#house"></use></svg><b>Главная</b></button>
+        <button class="side-tab" data-side-tab="projects"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#layout-grid"></use></svg><b>Объекты</b><em id="sideProjectCount">0</em></button>
+        <button class="side-tab" data-side-tab="finance"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#russian-ruble"></use></svg><b>Финансы</b></button>
+        <button class="side-tab" data-side-tab="leads"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#diamond"></use></svg><b>Заявки</b></button>
+        <button class="side-tab" data-side-tab="designers"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#sparkles"></use></svg><b>Дизайнеры</b></button>
+        <button class="side-tab" data-side-tab="masters"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#circle-user-round"></use></svg><b>Мастера</b></button>
+        <button class="side-tab" data-side-tab="knowledge"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#notebook-text"></use></svg><b>База знаний</b></button>
       </nav>
       <div class="sidebar-label projects-label">АКТИВНЫЕ ОБЪЕКТЫ</div>
       <div id="sideProjects" class="side-projects"></div>
@@ -39,11 +39,11 @@
   </div>
   <button id="fab" class="fab">＋</button>
   <nav class="tabs" aria-label="Основная навигация">
-    <button class="tab active" data-tab="home"><span>⌂</span><small>Главная</small></button>
-    <button class="tab" data-tab="projects"><span>▦</span><small>Объекты</small></button>
-    <button class="tab" data-tab="finance"><span>₽</span><small>Финансы</small></button>
-    <button class="tab" data-tab="leads"><span>◇</span><small>Заявки</small></button>
-    <button class="tab" data-tab="more"><span>•••</span><small>Ещё</small></button>
+    <button class="tab active" data-tab="home"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#house"></use></svg><small>Главная</small></button>
+    <button class="tab" data-tab="projects"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#layout-grid"></use></svg><small>Объекты</small></button>
+    <button class="tab" data-tab="finance"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#russian-ruble"></use></svg><small>Финансы</small></button>
+    <button class="tab" data-tab="leads"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#diamond"></use></svg><small>Заявки</small></button>
+    <button class="tab" data-tab="more"><svg class="nav-icon" aria-hidden="true" focusable="false"><use href="assets/icons/navigation.svg#ellipsis"></use></svg><small>Ещё</small></button>
   </nav>
   <dialog id="projectDlg">
     <form id="projectForm">
@@ -108,6 +108,6 @@
   <dialog id="detailDlg"><div id="detail" class="dialog-body"></div></dialog>
   <script src="auth.js?v=24"></script>
   <script src="app.js?v=24"></script>
-  <script src="cloud.js?v=35"></script>
+  <script src="cloud.js?v=36"></script>
 </body>
 </html>

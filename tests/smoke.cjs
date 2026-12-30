@@ -8,8 +8,8 @@ const { chromium } = require(require.resolve('playwright', { paths: [process.env
   const web = process.env.AUTH_MODE === 'web';
   const server = http.createServer((req, res) => {
     const name = req.url.split('?')[0] === '/' ? 'index.html' : req.url.split('?')[0].slice(1);
-    if (!['index.html','app.js','auth.js','cloud.js','styles.css','design-system.css','manifest.webmanifest'].includes(name)) { res.writeHead(404).end(); return; }
-    res.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : 'text/html');
+    if (!['index.html','app.js','auth.js','cloud.js','styles.css','design-system.css','manifest.webmanifest','assets/icons/navigation.svg'].includes(name)) { res.writeHead(404).end(); return; }
+    res.setHeader('Content-Type', name.endsWith('.js') ? 'text/javascript' : name.endsWith('.css') ? 'text/css' : name.endsWith('.svg') ? 'image/svg+xml' : 'text/html');
     res.end(fs.readFileSync(path.join(root,name)));
   });
   await new Promise(r => server.listen(0,'127.0.0.1',r));
@@ -205,6 +205,9 @@ const { chromium } = require(require.resolve('playwright', { paths: [process.env
       await page.fill('#webPassword','test-password-123');await page.click('#loginForm button');
     }
     await until(()=>page.locator('.dashboard-kpis .dashboard-metric').count().then(n=>n===5));pass('application loads');
+    assert.equal(await page.locator('.side-tab.active svg use').getAttribute('href'),'assets/icons/navigation.svg#house');
+    assert.equal(await page.locator('.report-result svg use').getAttribute('href'),'assets/icons/navigation.svg#chart-no-axes-column-increasing');
+    assert.equal((await page.request.get(new URL('assets/icons/navigation.svg',page.url()).href)).headers()['content-type'],'image/svg+xml');
     const knowledgeLoads=()=>apiCalls.filter(x=>x.url.endsWith('/knowledge-api')&&x.body.action==='load').length;await switchTab('knowledge');await until(()=>knowledgeLoads()===1);assert.match(await page.locator('#app').innerText(),/Загружаем данные/);await switchTab('knowledge');assert.equal(knowledgeLoads(),1);releaseKnowledgeLoad();await until(()=>page.locator('#app').innerText().then(text=>text.includes('Техкарты')));await switchTab('home');pass('progressive boot renders before secondary data and deduplicates an early route load');
     assert.equal(await page.locator('.sidebar').isVisible(),true);assert.match(await page.locator('#app').innerText(),/Требует внимания/);assert.match(await page.locator('#app').innerText(),/Итоговая прибыль ADMA/);assert.equal(await page.locator('#dashboardPeriod').inputValue(),new Date().toISOString().slice(0,7));assert.match(await page.locator('.brand').innerText(),/ADMA/);
     assert.deepEqual(await page.locator('.side-nav [data-side-tab] b').allTextContents(),['Главная','Объекты','Финансы','Заявки','Дизайнеры','Мастера','База знаний']);pass('desktop dashboard matches the approved application shell');

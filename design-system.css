@@ -225,3 +225,68 @@ body:has(.work-overview) .fab,body:has(#globalFinanceContent [data-open-general]
 .cash-receipts{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:10px 0 0;padding:10px 14px;border:1px solid #d7e5e3;border-left:3px solid #588780;border-radius:6px;background:#fff;color:#25483e;font-weight:600}
 .cash-receipts small{display:block;margin-top:2px;color:#526175;font-size:12px;font-weight:400}
 .cash-receipts strong{font-variant-numeric:tabular-nums;font-size:17px;white-space:nowrap}
+
+/* Indigo: shared control hierarchy; semantic money and warning colors stay distinct. */
+:root {
+  --bg: #f5f6fd;
+  --text: #111735;
+  --muted: #515c79;
+  --border: #dce0f0;
+  --blue: #253ce3;
+  --blue-hover: #1b2fc4;
+  --blue-soft: #e8ebfd;
+  --navy: #20294f;
+  --indigo-ink: #252d76;
+  --indigo-line: #c7cdf3;
+}
+.workspace-badge {border-color:transparent;background:#e3e7fc;font-weight:600}
+.brand span,.sidebar-label,.page-kicker,.report-eyebrow {color:var(--muted)!important}
+.sidebar,.topbar {background:#fcfcff!important}
+.nav-icon {display:block;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.side-tab {position:relative;color:var(--muted)!important}
+.side-tab.active::before {position:absolute;inset:3px auto 3px 0;width:3px;border-radius:3px;background:var(--blue);content:""}
+.side-tab em {min-width:19px;padding:2px 5px;border-radius:7px;background:var(--blue-soft);color:var(--indigo-ink);font-style:normal}
+.btn {min-height:44px;border-radius:11px;font-weight:650}
+.btn.primary {background:var(--blue);border-color:var(--blue)}
+.btn.primary:hover:enabled {background:var(--blue-hover);border-color:var(--blue-hover)}
+.btn.primary:active:enabled {background:#1727a2;border-color:#1727a2}
+.btn.secondary:not(.danger) {color:var(--indigo-ink);border-color:#cfd4ed}
+.btn.secondary:hover:enabled:not(.danger) {background:#eef0ff;border-color:#b6bff3}
+.report-actions .btn.secondary,.portfolio-panel .btn.secondary {background:#e3e6ff;border-color:transparent}
+.report-actions .btn.secondary:hover:enabled,.portfolio-panel .btn.secondary:hover:enabled {background:#d8dcff;border-color:#cbd1fa}
+.portfolio-panel .btn.secondary {min-height:36px;padding:7px 12px;font-size:12px}
+.report-actions .btn {padding-inline:19px;min-height:44px}
+.work-overview .dashboard-primary {grid-template-columns:repeat(2,minmax(0,1fr))}
+.report-section-head h2,.work-overview .section h2,.finance-workspace .section h2 {color:var(--text);font-weight:750}
+.work-overview .dashboard-attention {border:1px solid #dfa975;background:#fffdfb}
+.work-overview .dashboard-attention .report-eyebrow {color:#8c431d!important}
+.work-overview .attention-item strong,.work-overview .dashboard-project strong,.work-overview .dashboard-preview strong {color:var(--text)}
+.work-overview .attention-item>b {padding:4px 8px;border-radius:7px;background:#fff0d8;color:#794400}
+.work-overview .attention-item.critical>b {background:#ffe5ea;color:#962538}
+.work-overview .attention-item:hover,.work-overview .dashboard-project:hover {border-color:var(--border);background:#f3f5ff}
+.report-metrics .report-result {background:#dee3ff;border-color:#dce1fb}
+.report-metrics .report-result small {color:#293685}
+.report-metrics .report-result span {color:#3e4a73}
+.report-metrics .report-result strong {color:#121a55}
+.report-metrics .dashboard-metric:not(.report-result) strong,.report-current .dashboard-metric strong,.outstanding-total strong {color:var(--text)}
+.report-current {background:#e9edfd;border-color:#dee4fa}
+.report-current .balance-metric,.report-current .balance-metric:last-child {border-left-color:var(--indigo-line)}
+.cash-receipts {background:#f4faf8;border-left-color:#19755b;color:#155345;border-radius:9px}
+.finance-values .profit {color:var(--indigo-ink)}
+.fab {background:var(--blue);box-shadow:0 8px 20px #253ce32e}
+@media(min-width:900px) {
+  .work-overview .panel-card {min-height:222px}
+}
+@media(max-width:899px) {
+  .work-overview .dashboard-primary {grid-template-columns:minmax(0,1fr)}
+  .tab .nav-icon {margin:0 auto}
+  .tab.active {border-radius:10px;background:var(--blue-soft);font-weight:700}
+}
+@media(max-width:600px) {
+  .report-actions {display:grid;grid-template-columns:1fr 1.25fr}
+  .report-actions .btn {width:100%;min-height:44px;padding-inline:9px}
+  .work-overview .attention-item>b {padding-inline:5px}
+  .cash-receipts {flex-wrap:wrap}
+}
+.report-metrics .report-result {display:flow-root}
+.report-result-icon {box-sizing:content-box;float:right;width:20px;height:20px;margin:2px 0 5px 10px;padding:8px;border-radius:10px;background:#cdd5ff;color:#253ce3}
