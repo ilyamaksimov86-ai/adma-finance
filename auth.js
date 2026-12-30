@@ -4,6 +4,12 @@ window.AdmaAuth = (() => {
   let request, telegramData = '', refreshing = null;
   const read = () => { try { return JSON.parse(localStorage.getItem(key)||'null'); } catch { return null; } };
   const store = session => { if(session)localStorage.setItem(key,JSON.stringify(session));else localStorage.removeItem(key); };
+  const clearFinancialCache = () => {
+    for (const name of ['adma.projects','adma.expenses','adma.backup.projects','adma.backup.expenses']) {
+      try { localStorage.removeItem(name); } catch { /* optional, e.g. storage disabled */ }
+    }
+  };
+  const forget = () => { try { store(null); } finally { clearFinancialCache(); } };
   async function refresh() {
     const session=read();
     if(!session?.refresh_token)throw new Error('session_required');
@@ -11,7 +17,7 @@ window.AdmaAuth = (() => {
     try {
       const data=await request('web-auth',{action:'refresh',refreshToken:session.refresh_token});
       store(data.session);return data.session.access_token;
-    } catch(e) {if(['invalid_session','not_approved'].includes(e.message))store(null);throw e;}
+    } catch(e) {if(['invalid_session','not_approved'].includes(e.message))forget();throw e;}
   }
   return {
     init(post,initData) {request=post;telegramData=initData;},
@@ -31,13 +37,9 @@ window.AdmaAuth = (() => {
     async logout() {
       const session=read();
       try {if(session?.access_token)await request('web-auth',{action:'logout',accessToken:session.access_token});}
-      finally {
-        store(null);
-        // Never show the preceding user's financial cache to the next user.
-        for(const name of ['adma.projects','adma.expenses','adma.backup.projects','adma.backup.expenses'])localStorage.removeItem(name);
-      }
+      finally { forget(); }
     },
-    forget: () => store(null),
+    forget, clearFinancialCache,
   };
 })();
 window.addEventListener('storage',e=>{if(e.key==='adma.web.session'&&!e.newValue&&!window.Telegram?.WebApp?.initData)location.reload();});

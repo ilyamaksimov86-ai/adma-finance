@@ -144,3 +144,25 @@ After the first backup, record only aggregate database bytes, manifest bytes, so
 If validation fails, do not delete business data or backup artifacts. Disable future backup execution by unscheduling only `backup-adma-daily-check` (leave the existing cleanup Cron untouched), and pause further function deployment. Preserve `backup_runs`, manifests, blobs, and staging evidence for diagnosis. Re-enable scheduling only by reapplying the reviewed Cron definition after a reviewed fix and green validation.
 
 Do not roll back by dropping the bucket, tables, schema, Vault secret, or functions. Those actions can destroy evidence or recoverable data and require a separate destructive-operation plan.
+
+## Independent copy and recovery evidence (operator checklist; not enabled by this repository)
+
+The daily job **checks eligibility**, not daily recovery points: a successful run skips backups for 72 hours; with one daily check the next successful point can be nearly 96 hours later even without a fault. Agree the maximum tolerable data loss and recovery time with the owners. If they require a 24-hour recovery point, the current configuration does not meet it.
+
+1. Choose an approved private destination **outside the production account and its administrative access**. Require encryption, restricted access, destination-side versioning/immutable retention and a separate recovery identity; production credentials must not be able to erase the retained copies. Agree geography, period of retention and authorized operators before moving financial data. Do not copy to a public repository, personal drive, or this working tree.
+2. After each terminal success, record the backup ID, completion time, source checkpoint and `backup_runs.checksum` in a separately protected log. Copy **that manifest, all its table parts, and every content-addressed blob it references**, including blobs first written by older backups. A database dump alone does not contain attachment bytes. Stage the copy under a private prefix; mark it recoverable only after verification. Preserve the exact relative paths under the bucket root. Do not mirror source deletions or retire earlier verified copies if copying fails.
+3. On an isolated host, mount a downloaded/decrypted copy **read-only and quiescent**. Use the known success checksum from the separate log, not a value read out of the same downloaded manifest. With Node 22+:
+   ```text
+   node scripts/backup-verify-copy.mjs <local-copy-root> <backup-id> <trusted-checksum>
+   ```
+   This reads local files only, needs no credentials, and prints only aggregate verification counts. It verifies the V1 table set, manifest and data integrity, row shapes/keys, included FK relationships and referenced blob bytes against an empty logical target. A nonzero exit means **not verified**. This is **not a PostgreSQL restore**: it does not test live schema compatibility, application sign-in, access policies, excluded auth records, keys, or real recovery time.
+4. Have a monitor **outside the production project** alert the owner on a failed verification, failed copy, a missing first verified point, or age of the most recent independently verified recovery point beyond the agreed limit. For the current cadence, 96 hours plus a measured transfer/job grace is an initial operational alarm, not a guarantee. Alert separately if the monitor itself stops reporting. Record only timestamps, result and aggregate counts; no receipts, customer names, file paths or secrets.
+5. Monthly and after schema/storage changes, repeat the offline verification. Separately rehearse an actual recovery **only in an explicitly approved disposable isolated environment**, with independently available schema/migrations, auth/bootstrap configuration and separate credentials; verify relationships, balances, attachments and access for test roles. Document owner, last recovered timestamp, measured time to usability, failures and next drill date. No apply/restore or off-site transfer is shipped or scheduled here.
+
+Rehearse the verifier without customer data, a network connection, or a database:
+```text
+node --test tests/backup-offsite-copy.test.mjs
+```
+The fixtures include 24 synthetic table parts, a dependent row and a receipt blob. Tests also cover a wrong independent checksum, changed/missing blob, missing dependency and an external symlink. Green fixture tests do **not** attest that an external copy exists.
+
+References: [Supabase database backup coverage](https://supabase.com/docs/guides/platform/backups) and [Storage upload/overwrite semantics](https://supabase.com/docs/guides/storage/uploads/standard-uploads).

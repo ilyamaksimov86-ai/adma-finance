@@ -1,37 +1,52 @@
 /* @fragment 0510 */
   let editingProjectId = null;
   let showArchivedProjects = false;
-
   function canManageProjects() {
     return currentUser?.role === 'owner' || currentUser?.role === 'partner';
   }
-
   const actsFor = projectId => (state.acts || []).filter(x => x.projectId === projectId);
   const waybillsFor = projectId => (state.waybills || []).filter(x => x.projectId === projectId);
   const actCostsFor = actId => (state.actCosts || []).filter(x => x.actId === actId);
   const actPaymentsFor = actId => (state.actPayments || []).filter(x => x.actId === actId);
   const waybillPaymentsFor = waybillId => (state.waybillPayments || []).filter(x => x.waybillId === waybillId);
-  const totalAmounts = items => items.reduce((total, item) => total + numeric(item.amount), 0);
+  const toKopecks = value => Math.round(numeric(value)*100);
+  const totalKopecks = items => items.reduce((total, item) => total + toKopecks(item.amount), 0);
+  const totalAmounts = items => totalKopecks(items)/100;
   const actCost = actId => totalAmounts(actCostsFor(actId));
   const actPaid = actId => totalAmounts(actPaymentsFor(actId));
-  const actProfit = act => numeric(act.amount) - actCost(act.id);
+  const actProfit = act => (toKopecks(act.amount)-totalKopecks(actCostsFor(act.id)))/100;
   const waybillPaid = waybillId => totalAmounts(waybillPaymentsFor(waybillId));
-  const waybillProfit = waybill => numeric(waybill.amount) - waybillPaid(waybill.id);
+  const waybillProfit = waybill => (toKopecks(waybill.amount)-totalKopecks(waybillPaymentsFor(waybill.id)))/100;
+  const businessDayFormatter = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'});
+  function businessDate(now = new Date()) { return businessDayFormatter.format(now); }
+  const reportMonthLabel = month => month ? new Intl.DateTimeFormat('ru-RU',{month:'long',year:'numeric',timeZone:'Europe/Moscow'}).format(new Date(month+'-01T12:00:00Z')) : 'За всё время';
+  const outstanding = (projectId='') => totalAmounts((state.expenses||[]).filter(x=>(!projectId||x.projectId===projectId)&&pending(x)));
   const inMonth = (value, month) => !month || String(value || '').slice(0, 7) === month;
+  // Payment rows store numeric(14,2); sum whole kopecks, not floating-point rubles.
+  const receivedOnActsKopecks = month => totalKopecks((state.actPayments||[]).filter(x=>inMonth(x.date,month)));
+  const receiptMoney = cents => new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB',minimumFractionDigits:cents%100?2:0,maximumFractionDigits:2}).format(cents/100);
   function projectFinanceTotals(projectId, month = '') {
     const acts=actsFor(projectId).filter(x=>inMonth(x.date,month)),waybills=waybillsFor(projectId).filter(x=>inMonth(x.date,month));
     const actsAmount=totalAmounts(acts),actsProfit=acts.reduce((s,x)=>s+actProfit(x),0);
     const waybillsAmount=totalAmounts(waybills),waybillsProfit=waybills.reduce((s,x)=>s+waybillProfit(x),0);
     const checks=(state.expenses||[]).filter(x=>x.projectId===projectId&&inMonth(x.date,month));
-    return {actsAmount,actsProfit,waybillsAmount,waybillsProfit,checks:totalAmounts(checks),due:totalAmounts(checks.filter(pending)),profit:actsProfit+waybillsProfit};
+    return {actsAmount,actsProfit,waybillsAmount,waybillsProfit,checks:totalAmounts(checks),due:month?outstanding(projectId):totalAmounts(checks.filter(pending)),profit:actsProfit+waybillsProfit};
   }
   function companyFinanceTotals(month = '') {
-    const objectProfit=(state.projects||[]).reduce((s,p)=>s+projectFinanceTotals(p.id,month).profit,0);
-    const general=totalAmounts((state.companyExpenses||[]).filter(x=>inMonth(x.date,month)));
-    const dueTotal=totalAmounts((state.expenses||[]).filter(x=>pending(x)&&inMonth(x.date,month)));
-    return {objectProfit,general,due:dueTotal,profit:objectProfit-general};
+    const projectIds = new Set((state.projects||[]).map(p=>p.id));
+    const byDocument = (rows,key) => {
+      const indexed = new Map();
+      for(const row of rows) indexed.set(row[key],(indexed.get(row[key])||0)+toKopecks(row.amount));
+      return indexed;
+    };
+    let objectCents=0;
+    const actCosts=byDocument(state.actCosts||[],'actId');
+    const supplierPayments=byDocument(state.waybillPayments||[],'waybillId');
+    for(const act of state.acts||[]) if(projectIds.has(act.projectId)&&inMonth(act.date,month)) objectCents+=toKopecks(act.amount)-(actCosts.get(act.id)||0);
+    for(const waybill of state.waybills||[]) if(projectIds.has(waybill.projectId)&&inMonth(waybill.date,month)) objectCents+=toKopecks(waybill.amount)-(supplierPayments.get(waybill.id)||0);
+    const generalCents=totalKopecks((state.companyExpenses||[]).filter(x=>inMonth(x.date,month)));
+    return {objectProfit:objectCents/100,general:generalCents/100,due:outstanding(),profit:(objectCents-generalCents)/100};
   }
-
   function activeProjects() {
     return state.projects.filter(p => p.status !== 'archived');
   }
@@ -53,7 +68,7 @@
     const stages = stagesFor(projectId);
     if (!stages.length) return { stages, progress: 0, plannedProgress: null, current: null, next: null, delay: 0, delayed: [] };
     const progress = Math.round(stages.reduce((total, stage) => total + stage.progress, 0) / stages.length);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = businessDate();
     const dated = stages.filter(stage => stage.plannedStart && stage.plannedEnd);
     const plannedProgress = dated.length ? Math.round(dated.reduce((total, stage) => {
       if (today <= stage.plannedStart) return total;
@@ -350,13 +365,7 @@
     if (archive) archive.onclick = () => setProjectArchivedCloud(p.id, !isArchived);
     const operation = document.getElementById('objectOperation');
     if (operation) operation.onclick = () => openExpense(p.id);
-    const requiredModule=projectSection==='finance'?'finance':projectSection==='team'?'masters':['documents','tasks','photos'].includes(projectSection)?'operations':null;
-    if(requiredModule&&moduleState[requiredModule].status!=='loaded'){
-      const entry=moduleState[requiredModule];
-      $('#projectSection').innerHTML=`<div class="card empty">${entry.status==='error'?'Не удалось загрузить раздел.':'Загружаем данные раздела…'}${entry.status==='error'?'<br><button class="btn secondary" id="retryProjectModule">Повторить</button>':''}</div>`;
-      const retry=document.getElementById('retryProjectModule');if(retry)retry.onclick=()=>ensureModule(requiredModule,true).catch(()=>{});
-      if(entry.status==='idle')ensureModule(requiredModule).catch(()=>{});
-    }
+    if (sectionLoadGate($('#projectSection'),routeModules())) { /* navigation stays available */ }
     else if (projectSection === 'overview') renderProjectOverview(p);
     else if (projectSection === 'schedule') renderProjectSchedule(p);
     else if (projectSection === 'finance') renderProjectFinance(p);

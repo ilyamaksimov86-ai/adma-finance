@@ -102,7 +102,8 @@
     el.style.background = kind === 'error' ? '#fff0f0' : kind === 'ok' ? '#e8f6ee' : '#fff';
     el.style.color = kind === 'error' ? '#a92f2f' : kind === 'ok' ? '#246f4b' : '#333';
     el.textContent = text;
-    if (kind === 'ok') setTimeout(() => el.remove(), 2200);
+    clearTimeout(el._removeTimer);
+    if (kind === 'ok') el._removeTimer=setTimeout(() => el.remove(), 2200);
   }
 
   function post(path, body) {
@@ -120,7 +121,7 @@
         if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false && !data.error) return resolve(data);
         reject(new Error(data.error || `HTTP_${xhr.status}`));
       };
-      xhr.onerror = () => reject(new Error('Ошибка соединения с облаком. Данные формы сохранены.'));
+      xhr.onerror = () => reject(new Error('Связь с облаком прервана. Если вы сохраняли запись, проверьте список перед повтором.'));
       xhr.ontimeout = () => reject(new Error('Сервер не ответил вовремя. Проверьте список расходов перед повторным сохранением.'));
       xhr.send(JSON.stringify(body));
     });
@@ -227,31 +228,116 @@
   const mapKnowledgeIssue=x=>({...x,createdAt:x.created_at,updatedAt:x.updated_at,authorName:authorName(x)});
   const mapKnowledgeAttachment=x=>({...x,techCardId:x.tech_card_id||'',issueId:x.issue_id||'',filePath:x.storage_path,fileUrl:x.file_url||'',createdAt:x.created_at,authorName:authorName(x)});
 
-  const moduleState = Object.fromEntries(['finance','masters','operations','designers','leads','knowledge'].map(name => [name, { status: 'idle', promise: null, error: null }]));
+  const MODULE_TTL_MS = 60_000;
+  const moduleLabels = {core:'Объекты и чеки', finance:'Финансы', masters:'Команда', operations:'Задачи и файлы', designers:'Дизайнеры', leads:'Заявки', knowledge:'База знаний'};
+  const moduleState = Object.fromEntries(Object.keys(moduleLabels).map(name => [name, {status:'idle', promise:null, error:null, loadedAt:0}]));
+  let renderedRoute = '', renderFrame = 0, filtersTouched = false, viewBehind = false;
 
-  function moduleLoader(name) {
-    return ({ finance: loadFinanceCloud, masters: loadMastersCloud, operations: loadProjectOperationsCloud, designers: loadDesignersCloud, leads: loadLeadsCloud, knowledge: loadKnowledgeCloud })[name];
+  function routeModules() {
+    const admin = canManageProjects();
+    if (state.project) {
+      switch(projectSection) {
+        case 'overview': return admin ? ['finance'] : [];
+        case 'finance': return admin && projectFinanceSection !== 'checks' ? ['finance'] : [];
+        case 'schedule': return ['masters'];
+        case 'team': return admin ? ['masters','designers','leads'] : ['masters'];
+        case 'tasks': return admin ? ['operations','masters','finance'] : ['operations','masters'];
+        case 'photos': case 'documents': return ['operations'];
+        default: return [];
+      }
+    }
+    if (!admin) return [];
+    switch(state.tab) {
+      case 'home': return ['finance','masters','operations','designers','leads'];
+      case 'leads': case 'designers': return ['leads','designers'];
+      case 'finance': case 'knowledge': case 'masters': return [state.tab];
+      default: return [];
+    }
   }
 
+  function moduleLoader(name) {
+    return ({core:loadCoreCloud, finance:loadFinanceCloud, masters:loadMastersCloud, operations:loadProjectOperationsCloud, designers:loadDesignersCloud, leads:loadLeadsCloud, knowledge:loadKnowledgeCloud})[name];
+  }
+
+  const isStale = entry => !entry.loadedAt || Date.now()-entry.loadedAt >= MODULE_TTL_MS;
   function ensureModule(name, force = false) {
     const entry = moduleState[name];
     if (!entry) return Promise.reject(new Error('unknown_module'));
-    if (!force && entry.status === 'loaded') return Promise.resolve();
-    if (entry.status === 'loading' && entry.promise) return entry.promise;
-    entry.status = 'loading';
-    entry.error = null;
-    entry.promise = Promise.resolve().then(() => moduleLoader(name)()).then(() => {
-      entry.status = 'loaded';
-      entry.promise = null;
-      if (cloudReady) render();
-    }).catch(error => {
-      entry.status = 'error';
-      entry.error = error;
-      entry.promise = null;
-      if (cloudReady) render();
+    if (entry.promise) {
+      if (!force) return entry.promise;
+      // A refresh after a confirmed write cannot reuse a read begun before it.
+      const reload=()=>{entry.queued=null;return ensureModule(name,true)};
+      return entry.queued ||= entry.promise.then(reload,reload);
+    }
+    if (!force && !entry.error && !isStale(entry)) return Promise.resolve();
+    if (!entry.loadedAt) entry.status='loading';
+    entry.error=null;
+    entry.promise=Promise.resolve().then(()=>moduleLoader(name)()).then(()=>{
+      entry.loadedAt=Date.now();
+      entry.status='loaded';
+    },error=>{
+      entry.status=entry.loadedAt?'loaded':'error';
+      entry.error=error;
+      if (cloudReady && ['invalid_session','session_required','not_approved','not_registered'].includes(error?.message)) resetAccess();
       throw error;
+    }).finally(()=>{
+      entry.promise=null;
+      if (cloudReady && (name==='core' || routeModules().includes(name))) scheduleDataRender(name);
     });
     return entry.promise;
+  }
+
+  const changedModules=new Set();
+  function scheduleDataRender(name) {
+    changedModules.add(name);
+    if (renderFrame) return;
+    renderFrame=requestAnimationFrame(()=>{
+      renderFrame=0;
+      // A later navigation has already drawn the data it needs.
+      const relevant=['core',...routeModules()].some(n=>changedModules.has(n));
+      changedModules.clear();
+      if (!cloudReady || !relevant) return;
+      if (filtersTouched || document.activeElement?.matches('#app input,#app select,#app textarea') || document.querySelector('dialog[open]')) {
+        viewBehind=true;
+        syncDataStatus();
+      } else render();
+    });
+  }
+
+  function requestRouteData(names) {
+    return Promise.allSettled(names.map(name=>ensureModule(name)));
+  }
+
+  function revalidateVisible() {
+    if (!cloudReady || document.visibilityState!=='visible' || document.querySelector('dialog[open]')) return;
+    const names=['core',...routeModules()].filter(name=>isStale(moduleState[name]));
+    if (!names.length) return;
+    requestRouteData(names);
+    syncDataStatus();
+  }
+
+  function sectionLoadGate(root, names, heading='') {
+    const missing=names.filter(name=>moduleState[name].status!=='loaded');
+    if (!missing.length) return false;
+    const failed=missing.filter(name=>moduleState[name].error);
+    root.innerHTML=heading+'<div class="card empty" role="status">'+(failed.length?'Не удалось загрузить: '+failed.map(n=>moduleLabels[n]).join(', ')+'.':'Загружаем данные…')+'</div>';
+    return true;
+  }
+
+  function syncDataStatus() {
+    const names=['core',...routeModules()], failed=names.filter(name=>moduleState[name].error);
+    const updating=names.some(name=>moduleState[name].promise && moduleState[name].loadedAt);
+    let notice=document.getElementById('routeDataStatus');
+    if (!failed.length && !updating && !viewBehind) { notice?.remove(); return; }
+    if (!notice) { notice=document.createElement('div'); notice.id='routeDataStatus'; notice.className='card'; notice.setAttribute('role','status'); $('#app').prepend(notice); }
+    const cachedFailure=failed.some(n=>moduleState[n].loadedAt);
+    const text=failed.length?'Не обновились: '+failed.map(n=>moduleLabels[n]).join(', ')+'. '+(cachedFailure?'Показаны последние полученные данные.':'Часть данных недоступна.'):viewBehind?'Данные обновились. Примените их, когда закончите работу с фильтрами.':'Обновляем данные…';
+    notice.textContent=text+' ';
+    if (failed.length || viewBehind) {
+      const retry=document.createElement('button');retry.className='btn secondary';retry.textContent=failed.length?'Повторить':'Показать обновления';
+      retry.onclick=()=>{ filtersTouched=false; viewBehind=false; if(failed.length)requestRouteData(failed); render(); };
+      notice.append(retry);
+    }
   }
 
   function patchMapped(listName, raw, mapper) {
@@ -266,8 +352,17 @@
     state[listName] = (state[listName] || []).filter(item => item.id !== id);
   }
 
-  let globalFinanceSection = 'summary';
-
+  let globalFinanceSection = 'summary', globalFinancePeriod = null;
+  const financeRegisterFilters = new Map();
+  function bindFinanceFilters(root,prefix,scope,draw){
+    const values=financeRegisterFilters.get(scope)||{};
+    financeRegisterFilters.set(scope,values);
+    for(const field of ['From','To','Category']){
+      const input=root.querySelector('#'+prefix+field); input.value=values[field]||'';
+      input.onchange=()=>{values[field]=input.value;draw()};
+    }
+    draw();
+  }
   async function loadFinanceCloud() {
     if (!canManageProjects()) {
       state.acts=[];state.actCosts=[];state.actPayments=[];state.waybills=[];state.waybillPayments=[];state.companyExpenses=[];
@@ -312,7 +407,7 @@
   const designerPriorityLabels = {low:'Низкий',normal:'Обычный',high:'Высокий'};
   const designerInteractionLabels = {message:'Сообщение',call:'Звонок',meeting:'Встреча',note:'Заметка',other:'Другое'};
 
-  async function loadDesignersCloud(){if(!canManageProjects()){state.designers=[];state.designerInteractions=[];state.designerUsers=[];return}const data=await designersApi('load');state.designers=(data.designers||[]).map(mapDesigner);state.designerInteractions=(data.interactions||[]).map(mapDesignerInteraction);state.designerUsers=data.users||[];if(data.projects)state.projects=(data.projects||[]).map(p=>{const existing=state.projects.find(x=>x.id===p.id);return existing?{...existing,designerId:p.designer_id||''}:mapProject(p)})}
+  async function loadDesignersCloud(){if(!canManageProjects()){state.designers=[];state.designerInteractions=[];state.designerUsers=[];return}const data=await designersApi('load');state.designers=(data.designers||[]).map(mapDesigner);state.designerInteractions=(data.interactions||[]).map(mapDesignerInteraction);state.designerUsers=data.users||[]}
 
   let leadSearch = '';
   let leadStatusFilter = '';
@@ -353,18 +448,27 @@
   function renderKnowledgeResults(){const root=document.getElementById('knowledgeResults');if(!root)return;const tech=knowledgeSection==='tech',items=filteredKnowledge();root.innerHTML=items.map(item=>tech?`<button class="card knowledge-card" data-tech-card="${esc(item.id)}"><span class="knowledge-card-icon">▤</span><span class="grow"><span class="badge neutral">${esc(item.category)}</span><strong>${esc(item.title)}</strong><small>${esc(knowledgeExcerpt(item.description)||'Описание не добавлено')}</small><span class="knowledge-card-meta">${knowledgeItemsFor(item.id).length} пунктов · обновлено ${knowledgeDate(item.updatedAt)}</span></span></button>`:`<button class="card knowledge-card issue" data-issue="${esc(item.id)}"><span class="knowledge-card-icon">!</span><span class="grow"><span class="badge pending">${esc(item.category)}</span><strong>${esc(item.title)}</strong><small>${esc(knowledgeExcerpt(item.problem)||'Описание проблемы не добавлено')}</small><span class="knowledge-card-meta">Обновлено ${knowledgeDate(item.updatedAt)}</span></span></button>`).join('')||`<div class="card empty">${tech?'Техкарт':'Косяков'} по выбранным условиям пока нет</div>`;document.getElementById('knowledgeCount').textContent=`${items.length} записей`;root.querySelectorAll('[data-tech-card]').forEach(button=>button.onclick=()=>openTechCardDialog(button.dataset.techCard));root.querySelectorAll('[data-issue]').forEach(button=>button.onclick=()=>openKnowledgeIssueDialog(button.dataset.issue))}
   function renderKnowledgeCloudHotfix(){const action=knowledgeSection==='tech'?'+ Добавить техкарту':'+ Добавить косяк';$('#app').innerHTML=`${pageHeader('ADMA · ОПЫТ','База знаний','Технологии и решения ADMA',`<button id="addKnowledge" class="btn primary">${action}</button>`)}${sectionTabs([['tech','Техкарты'],['issues','Косяки']],knowledgeSection,'data-knowledge-section')}<section class="knowledge-filters"><label>Поиск<input id="knowledgeSearch" type="search" value="${esc(knowledgeSearch)}" placeholder="Название, этап или содержание"></label><label>Этап / категория<select id="knowledgeCategory"><option value="">Все категории</option>${knowledgeCategories().map(x=>`<option value="${esc(x)}" ${knowledgeCategory===x?'selected':''}>${esc(x)}</option>`).join('')}</select></label><span id="knowledgeCount"></span></section><div id="knowledgeResults" class="knowledge-list"></div>`;document.querySelectorAll('[data-knowledge-section]').forEach(button=>button.onclick=()=>{knowledgeSection=button.dataset.knowledgeSection;knowledgeSearch='';knowledgeCategory='';document.getElementById('knowledgeSearch').value='';document.getElementById('knowledgeCategory').value='';document.querySelectorAll('[data-knowledge-section]').forEach(tab=>tab.classList.toggle('active',tab.dataset.knowledgeSection===knowledgeSection));document.getElementById('addKnowledge').textContent=knowledgeSection==='tech'?'+ Добавить техкарту':'+ Добавить косяк';renderKnowledgeResults()});document.getElementById('knowledgeSearch').oninput=event=>{knowledgeSearch=event.target.value;renderKnowledgeResults()};document.getElementById('knowledgeCategory').onchange=event=>{knowledgeCategory=event.target.value;renderKnowledgeResults()};document.getElementById('addKnowledge').onclick=()=>knowledgeSection==='tech'?openTechCardDialog():openKnowledgeIssueDialog();renderKnowledgeResults()}
 
-  async function loadCloud() {
-    const data = await api('load');
-    state.projects = (data.projects || []).map(mapProject);
-    state.expenses = (data.expenses || []).map(mapExpense);
-    state.stages = (data.stages || []).map(mapStage);
-    const modules=[['Финансы','finance'],['Команда','masters'],['Задачи и файлы','operations'],['Дизайнеры','designers'],['Заявки','leads'],['База знаний','knowledge']];
-    const results=await Promise.allSettled(modules.map(([,name])=>ensureModule(name,true)));
-    dashboardLoadErrors=results.flatMap((result,index)=>result.status==='rejected'?[modules[index][0]]:[]);
-    save();
-    render();
-    if(dashboardLoadErrors.length)banner(`Не загрузились: ${dashboardLoadErrors.join(', ')}. Остальные данные доступны.`,'error');
-    return data;
+  function resetAccess() {
+    cloudReady=false;
+    document.body.dataset.locked='loading';
+    for(const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+    $('#app').textContent='Проверяем доступ…';
+    location.reload();
+  }
+
+  async function loadCoreCloud() {
+    const data=await api('load');
+    // Do not replace a known-good snapshot with malformed/partial data.
+    if (!data.current_user?.id || !Array.isArray(data.projects) || !Array.isArray(data.expenses) || !Array.isArray(data.stages)) throw new Error('incomplete_load');
+    const projects=data.projects.map(mapProject), expenses=data.expenses.map(mapExpense), stages=data.stages.map(mapStage);
+    // A fresh page discards every previously authorized in-memory module.
+    if (currentUser && (currentUser.id!==data.current_user.id || currentUser.role!==data.current_user.role ||
+      (currentUser.role==='foreman' && state.projects.some(p=>!projects.some(next=>next.id===p.id))))) {
+      resetAccess();
+      return;
+    }
+    currentUser=data.current_user;
+    Object.assign(state,{projects,expenses,stages});
   }
 
   function expensePayload() {
@@ -383,14 +487,12 @@
       receipt_path: previous?.receiptPath || null,
     };
   }
-
   async function uploadReceiptViaXHR(file) {
     const credentials = await AdmaAuth.credentials();
     return new Promise((resolve, reject) => {
       const form = new FormData();
       for (const [key, value] of Object.entries(credentials)) form.append(key, value);
       form.append('file', file, file.name || 'receipt.jpg');
-
       const xhr = new XMLHttpRequest();
       xhr.open('POST', SUPABASE_FUNCTIONS + '/receipt-upload', true);
       xhr.timeout = 45000;
@@ -418,7 +520,6 @@
       xhr.send(form);
     });
   }
-
   async function attachNewReceipt(payload) {
     if (receiptPreparation) await receiptPreparation;
     if (receiptError) throw receiptError;
@@ -446,10 +547,6 @@
     payload.receipt_path = data.path;
     return payload;
   }
-
-
-
-
   // PDF_EXPORT_V16
   function pendingExpensesForPdf(projectId) {
     return [...state.expenses].filter(e => pending(e) && e.projectId === projectId).sort((a, b) => {
@@ -458,7 +555,6 @@
       return pa.localeCompare(pb, 'ru') || a.date.localeCompare(b.date);
     });
   }
-
   async function requestReimbursementPdfViaXHR(expenseIds = null) {
     const credentials = await AdmaAuth.credentials();
     return new Promise((resolve, reject) => {
@@ -485,7 +581,6 @@
       xhr.send(form);
     });
   }
-
   function openPdfUrl(url) {
     if (!url) throw new Error('Сервер не вернул ссылку на PDF');
     try {
@@ -502,7 +597,6 @@
     a.click();
     a.remove();
   }
-
   async function createReimbursementPdf(expenseIds = null) {
     // An empty selection must never fall back to exporting every project.
     if (!Array.isArray(expenseIds) || !expenseIds.length) {
@@ -523,7 +617,6 @@
       throw e;
     }
   }
-
   function ensurePdfDialog() {
     let dlg = document.getElementById('pdfDlg');
     if (dlg) return dlg;
@@ -534,7 +627,6 @@
     dlg.querySelector('#closePdf').onclick = () => dlg.close();
     return dlg;
   }
-
   function openPdfSelection(projectId) {
     const expenses = pendingExpensesForPdf(projectId);
     if (!expenses.length) {
@@ -549,7 +641,6 @@
       const title = e.supplier || e.category || 'Расход';
       return `<label class="card row" style="margin-bottom:8px;cursor:pointer"><input class="pdfExpenseCheck" type="checkbox" value="${esc(e.id)}" checked style="width:22px;height:22px;margin:0;flex:0 0 auto"><div class="grow"><strong>${esc(title)}</strong><div class="muted">${esc(p?.name || '')} · ${fmt(e.date)}${e.receiptPath ? ' · чек есть' : ''}</div></div><strong>${money(e.amount)}</strong></label>`;
     }).join('');
-
     const update = () => {
       const selected = [...dlg.querySelectorAll('.pdfExpenseCheck:checked')];
       const ids = new Set(selected.map(x => x.value));
@@ -577,13 +668,11 @@
     update();
     if (!dlg.open) dlg.showModal();
   }
-
   function renderDueCloud() {
     const arr = state.expenses.filter(pending).sort((a, b) => b.date.localeCompare(a.date));
     $('#app').innerHTML = `<section class="hero"><small>Всего к возмещению</small><div class="amount">${money(due())}</div><small>${arr.length} чеков</small></section><p class="muted">PDF для заказчика можно выгрузить в карточке объекта.</p><div id="list"></div>`;
     renderExpenses(arr, $('#list'));
   }
-
   // PROJECT_EDIT_ARCHIVE_V15
 
   function canDeleteProjects() {
@@ -651,37 +740,52 @@
 
   let editingProjectId = null;
   let showArchivedProjects = false;
-
   function canManageProjects() {
     return currentUser?.role === 'owner' || currentUser?.role === 'partner';
   }
-
   const actsFor = projectId => (state.acts || []).filter(x => x.projectId === projectId);
   const waybillsFor = projectId => (state.waybills || []).filter(x => x.projectId === projectId);
   const actCostsFor = actId => (state.actCosts || []).filter(x => x.actId === actId);
   const actPaymentsFor = actId => (state.actPayments || []).filter(x => x.actId === actId);
   const waybillPaymentsFor = waybillId => (state.waybillPayments || []).filter(x => x.waybillId === waybillId);
-  const totalAmounts = items => items.reduce((total, item) => total + numeric(item.amount), 0);
+  const toKopecks = value => Math.round(numeric(value)*100);
+  const totalKopecks = items => items.reduce((total, item) => total + toKopecks(item.amount), 0);
+  const totalAmounts = items => totalKopecks(items)/100;
   const actCost = actId => totalAmounts(actCostsFor(actId));
   const actPaid = actId => totalAmounts(actPaymentsFor(actId));
-  const actProfit = act => numeric(act.amount) - actCost(act.id);
+  const actProfit = act => (toKopecks(act.amount)-totalKopecks(actCostsFor(act.id)))/100;
   const waybillPaid = waybillId => totalAmounts(waybillPaymentsFor(waybillId));
-  const waybillProfit = waybill => numeric(waybill.amount) - waybillPaid(waybill.id);
+  const waybillProfit = waybill => (toKopecks(waybill.amount)-totalKopecks(waybillPaymentsFor(waybill.id)))/100;
+  const businessDayFormatter = new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'});
+  function businessDate(now = new Date()) { return businessDayFormatter.format(now); }
+  const reportMonthLabel = month => month ? new Intl.DateTimeFormat('ru-RU',{month:'long',year:'numeric',timeZone:'Europe/Moscow'}).format(new Date(month+'-01T12:00:00Z')) : 'За всё время';
+  const outstanding = (projectId='') => totalAmounts((state.expenses||[]).filter(x=>(!projectId||x.projectId===projectId)&&pending(x)));
   const inMonth = (value, month) => !month || String(value || '').slice(0, 7) === month;
+  // Payment rows store numeric(14,2); sum whole kopecks, not floating-point rubles.
+  const receivedOnActsKopecks = month => totalKopecks((state.actPayments||[]).filter(x=>inMonth(x.date,month)));
+  const receiptMoney = cents => new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB',minimumFractionDigits:cents%100?2:0,maximumFractionDigits:2}).format(cents/100);
   function projectFinanceTotals(projectId, month = '') {
     const acts=actsFor(projectId).filter(x=>inMonth(x.date,month)),waybills=waybillsFor(projectId).filter(x=>inMonth(x.date,month));
     const actsAmount=totalAmounts(acts),actsProfit=acts.reduce((s,x)=>s+actProfit(x),0);
     const waybillsAmount=totalAmounts(waybills),waybillsProfit=waybills.reduce((s,x)=>s+waybillProfit(x),0);
     const checks=(state.expenses||[]).filter(x=>x.projectId===projectId&&inMonth(x.date,month));
-    return {actsAmount,actsProfit,waybillsAmount,waybillsProfit,checks:totalAmounts(checks),due:totalAmounts(checks.filter(pending)),profit:actsProfit+waybillsProfit};
+    return {actsAmount,actsProfit,waybillsAmount,waybillsProfit,checks:totalAmounts(checks),due:month?outstanding(projectId):totalAmounts(checks.filter(pending)),profit:actsProfit+waybillsProfit};
   }
   function companyFinanceTotals(month = '') {
-    const objectProfit=(state.projects||[]).reduce((s,p)=>s+projectFinanceTotals(p.id,month).profit,0);
-    const general=totalAmounts((state.companyExpenses||[]).filter(x=>inMonth(x.date,month)));
-    const dueTotal=totalAmounts((state.expenses||[]).filter(x=>pending(x)&&inMonth(x.date,month)));
-    return {objectProfit,general,due:dueTotal,profit:objectProfit-general};
+    const projectIds = new Set((state.projects||[]).map(p=>p.id));
+    const byDocument = (rows,key) => {
+      const indexed = new Map();
+      for(const row of rows) indexed.set(row[key],(indexed.get(row[key])||0)+toKopecks(row.amount));
+      return indexed;
+    };
+    let objectCents=0;
+    const actCosts=byDocument(state.actCosts||[],'actId');
+    const supplierPayments=byDocument(state.waybillPayments||[],'waybillId');
+    for(const act of state.acts||[]) if(projectIds.has(act.projectId)&&inMonth(act.date,month)) objectCents+=toKopecks(act.amount)-(actCosts.get(act.id)||0);
+    for(const waybill of state.waybills||[]) if(projectIds.has(waybill.projectId)&&inMonth(waybill.date,month)) objectCents+=toKopecks(waybill.amount)-(supplierPayments.get(waybill.id)||0);
+    const generalCents=totalKopecks((state.companyExpenses||[]).filter(x=>inMonth(x.date,month)));
+    return {objectProfit:objectCents/100,general:generalCents/100,due:outstanding(),profit:(objectCents-generalCents)/100};
   }
-
   function activeProjects() {
     return state.projects.filter(p => p.status !== 'archived');
   }
@@ -703,7 +807,7 @@
     const stages = stagesFor(projectId);
     if (!stages.length) return { stages, progress: 0, plannedProgress: null, current: null, next: null, delay: 0, delayed: [] };
     const progress = Math.round(stages.reduce((total, stage) => total + stage.progress, 0) / stages.length);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = businessDate();
     const dated = stages.filter(stage => stage.plannedStart && stage.plannedEnd);
     const plannedProgress = dated.length ? Math.round(dated.reduce((total, stage) => {
       if (today <= stage.plannedStart) return total;
@@ -867,7 +971,7 @@
     }
   }
 
-  let dashboardPeriod = new Date().toISOString().slice(0, 7);
+  let dashboardPeriod = businessDate().slice(0,7);
   let dashboardLoadErrors = [];
 
   function renderHomeCloud() {
@@ -875,11 +979,11 @@
       $('#app').innerHTML=`${pageHeader('ADMA · ОБЗОР','Главная','Операционный Dashboard доступен владельцу и партнёру')}${moduleScreen('⌂','Доступ ограничен','Финансовые и CRM-агрегаты Главной доступны административным ролям.','Объекты остаются доступны через основное меню')}`;
       return;
     }
-    const today = new Date().toISOString().slice(0, 10);
-    const monthLabel = new Intl.DateTimeFormat('ru-RU',{month:'long',year:'numeric'}).format(new Date(`${dashboardPeriod}-01T12:00:00`));
+    const today = businessDate();
+    const monthLabel = reportMonthLabel(dashboardPeriod);
     const projects = activeProjects();
-    const finance = companyFinanceTotals(dashboardPeriod);
-    const overdueDays = value => Math.max(1,daysBetween(String(value||'').slice(0,10),today));
+    const finance = moduleState.finance.status==='loaded'?companyFinanceTotals(dashboardPeriod):null;
+    const overdueDays = value => Math.max(1,daysBetween(String(value||'').length>10?businessDate(new Date(value)):String(value||'').slice(0,10),today));
     const taskOwner = task => taskAssigneeLabel(task)==='Не назначен'?'':taskAssigneeLabel(task);
     const attentions=[];
     projects.forEach(project=>{
@@ -887,28 +991,70 @@
       summary.delayed.forEach(stage=>attentions.push({priority:2,days:stage.plannedEnd?overdueDays(stage.plannedEnd):1,icon:'!',title:`Этап «${stage.name}» задерживается`,detail:`${project.name} · ${delayLabel(summary)}`,projectId:project.id,section:'schedule'}));
       if(project.plannedEndDate&&project.plannedEndDate<today&&!['handover','warranty'].includes(project.status))attentions.push({priority:2,days:overdueDays(project.plannedEndDate),icon:'!',title:'Просрочена плановая сдача',detail:`${project.name} · ${overdueDays(project.plannedEndDate)} дн.`,projectId:project.id,section:'overview'});
     });
-    (state.projectTasks||[]).forEach(task=>{
+    if(moduleState.operations.status==='loaded')(state.projectTasks||[]).forEach(task=>{
       const bucket=taskBucket(task,today),project=proj(task.projectId);if(bucket==='overdue')attentions.push({priority:2,days:overdueDays(task.deadline),icon:'✓',title:`Просрочена задача · ${task.title}`,detail:`${project?.name||'Объект'} · ${overdueDays(task.deadline)} дн.${taskOwner(task)?' · '+taskOwner(task):''}`,projectId:task.projectId,section:'tasks'});else if(bucket==='today'&&task.priority==='urgent')attentions.push({priority:1,days:0,icon:'✓',title:`Срочная задача сегодня · ${task.title}`,detail:project?.name||'Объект',projectId:task.projectId,section:'tasks'});
     });
-    (state.leads||[]).filter(leadOverdue).forEach(lead=>attentions.push({priority:2,days:overdueDays(lead.nextContactAt),icon:'◇',title:`Заявка · ${lead.clientName}`,detail:`${lead.nextAction||'Следующий контакт'} · ${overdueDays(lead.nextContactAt)} дн.`,leadId:lead.id}));
-    (state.designers||[]).filter(designerOverdue).forEach(designer=>attentions.push({priority:2,days:overdueDays(designer.nextContactAt),icon:'✦',title:`Связаться с дизайнером · ${designerName(designer)}`,detail:`${designer.nextAction||'Следующий контакт'} · ${overdueDays(designer.nextContactAt)} дн.`,designerId:designer.id}));
-    (state.acts||[]).filter(x=>['issued','signed','partially_paid'].includes(x.status)&&actPaid(x.id)<numeric(x.amount)).forEach(x=>attentions.push({priority:1,days:0,icon:'₽',title:`Акт №${x.number} ожидает оплаты`,detail:`${proj(x.projectId)?.name||'Объект'} · ${money(numeric(x.amount)-actPaid(x.id))}`,projectId:x.projectId,section:'finance',financeSection:'acts'}));
-    (state.waybills||[]).filter(x=>['sent','partially_paid'].includes(x.status)&&waybillPaid(x.id)<numeric(x.amount)).forEach(x=>attentions.push({priority:1,days:0,icon:'₽',title:`Накладная №${x.number} не закрыта`,detail:`${proj(x.projectId)?.name||'Объект'} · ${money(numeric(x.amount)-waybillPaid(x.id))}`,projectId:x.projectId,section:'finance',financeSection:'waybills'}));
+    if(moduleState.leads.status==='loaded')(state.leads||[]).filter(leadOverdue).forEach(lead=>attentions.push({priority:2,days:overdueDays(lead.nextContactAt),icon:'◇',title:`Заявка · ${lead.clientName}`,detail:`${lead.nextAction||'Следующий контакт'} · ${overdueDays(lead.nextContactAt)} дн.`,leadId:lead.id}));
+    if(moduleState.designers.status==='loaded')(state.designers||[]).filter(designerOverdue).forEach(designer=>attentions.push({priority:2,days:overdueDays(designer.nextContactAt),icon:'✦',title:`Связаться с дизайнером · ${designerName(designer)}`,detail:`${designer.nextAction||'Следующий контакт'} · ${overdueDays(designer.nextContactAt)} дн.`,designerId:designer.id}));
+    if(moduleState.finance.status==='loaded')(state.acts||[]).filter(x=>['issued','signed','partially_paid'].includes(x.status)&&actPaid(x.id)<numeric(x.amount)).forEach(x=>attentions.push({priority:1,days:0,icon:'₽',title:`Акт №${x.number} ожидает оплаты`,detail:`${proj(x.projectId)?.name||'Объект'} · ${money(numeric(x.amount)-actPaid(x.id))}`,projectId:x.projectId,section:'finance',financeSection:'acts'}));
+    if(moduleState.finance.status==='loaded')(state.waybills||[]).filter(x=>['sent','partially_paid'].includes(x.status)&&waybillPaid(x.id)<numeric(x.amount)).forEach(x=>attentions.push({priority:1,days:0,icon:'₽',title:`Накладная №${x.number} не закрыта`,detail:`${proj(x.projectId)?.name||'Объект'} · ${money(numeric(x.amount)-waybillPaid(x.id))}`,projectId:x.projectId,section:'finance',financeSection:'waybills'}));
     const attention=attentions.sort((a,b)=>b.priority-a.priority||b.days-a.days).slice(0,10);
-    const attentionHtml=attention.map(item=>`<button class="attention-item ${item.priority===2?'critical':'warning'}" ${item.projectId?`data-open-project="${esc(item.projectId)}" data-section="${esc(item.section)}" data-finance-section="${esc(item.financeSection||'')}"`:item.leadId?`data-home-lead="${esc(item.leadId)}"`:`data-home-designer="${esc(item.designerId)}"`}><span class="attention-icon">${item.icon}</span><span class="grow"><strong>${esc(item.title)}</strong><span>${esc(item.detail)}</span></span><b>${item.priority===2?'Критично':'Важно'}</b></button>`).join('');
+    const attentionRows=attention.map(item=>`<button class="attention-item ${item.priority===2?'critical':'warning'}" ${item.projectId?`data-open-project="${esc(item.projectId)}" data-section="${esc(item.section)}" data-finance-section="${esc(item.financeSection||'')}"`:item.leadId?`data-home-lead="${esc(item.leadId)}"`:`data-home-designer="${esc(item.designerId)}"`}><span aria-hidden="true" class="attention-icon">${item.icon}</span><span class="grow"><strong>${esc(item.title)}</strong><span>${esc(item.detail)}</span></span><b>${item.priority===2?'Критично':'Важно'}</b></button>`);
+    const attentionHtml=attentionRows.slice(0,3).join('')+(attentionRows.length>3?`<details class="dashboard-more"><summary>Ещё ${attentionRows.length-3}</summary>${attentionRows.slice(3).join('')}</details>`:'');
     const activeLeads=(state.leads||[]).filter(x=>!leadTerminal(x)),newLeads=activeLeads.filter(x=>x.status==='new'),contracts=(state.leads||[]).filter(x=>x.status==='contract'),overdueLeads=activeLeads.filter(leadOverdue);
     const leadRank={new:1,negotiation:2,estimate:3,measurement:4,contacted:5,contract:6,lost:7};
     const leadPreview=[...(state.leads||[])].sort((a,b)=>(leadOverdue(b)?1:0)-(leadOverdue(a)?1:0)||(leadRank[a.status]||9)-(leadRank[b.status]||9)||String(b.createdAt).localeCompare(String(a.createdAt))).slice(0,5);
     const activeDesigners=(state.designers||[]).filter(x=>!x.isArchived&&!designerTerminalStatuses.has(x.status)),designerOverdues=activeDesigners.filter(designerOverdue),referredDesigners=activeDesigners.filter(x=>['referred_lead','has_project'].includes(x.status)),projectDesigners=activeDesigners.filter(x=>x.status==='has_project'||designerProjects(x.id).length),designerContacts=activeDesigners.filter(x=>x.nextContactAt).sort((a,b)=>(designerOverdue(b)?1:0)-(designerOverdue(a)?1:0)||a.nextContactAt.localeCompare(b.nextContactAt)).slice(0,5);
     const tasks=(state.projectTasks||[]).filter(x=>!['completed','cancelled'].includes(x.status)),taskCounts={overdue:0,today:0,upcoming:0};tasks.forEach(x=>{const bucket=taskBucket(x,today);if(taskCounts[bucket]!=null)taskCounts[bucket]++});const taskPreview=[...tasks].sort((a,b)=>(taskBucket(a,today)==='overdue'?0:taskBucket(a,today)==='today'?1:2)-(taskBucket(b,today)==='overdue'?0:taskBucket(b,today)==='today'?1:2)||String(a.deadline||'9999').localeCompare(String(b.deadline||'9999'))).slice(0,5);
-    const projectRows=projects.slice(0,8).map(project=>{const summary=scheduleSummary(project.id),responsible=(state.projectResponsibles||[]).find(x=>x.project_id===project.id&&x.user?.is_active!==false)?.user,current=summary.current||summary.next;return `<button class="dashboard-project" data-open-project="${esc(project.id)}"><span class="status-dot ${summary.delay?'critical':summary.stages.length?'':'warn'}"></span><span class="grow"><strong>${esc(project.name)}</strong><span>${esc(projectStatusLabel(project.status))} · ${summary.stages.length?summary.progress+'%':'готовность не задана'}${responsible?' · '+esc(responsibleName(responsible)):''}</span><span>${esc(current?.name||'Текущий этап не определён')} · сдача ${esc(projectDate(project.plannedEndDate))}</span></span><b>${esc(summary.delay?`−${summary.delay} дн.`:summary.stages.length?'По графику':'Нет данных')}</b></button>`}).join('');
+    const portfolioRows=projects.slice(0,8).map(project=>{const summary=scheduleSummary(project.id),responsible=(state.projectResponsibles||[]).find(x=>x.project_id===project.id&&x.user?.is_active!==false)?.user,current=summary.current||summary.next;return `<button class="dashboard-project" data-open-project="${esc(project.id)}"><span class="status-dot ${summary.delay?'critical':summary.stages.length?'':'warn'}"></span><span class="grow"><strong>${esc(project.name)}</strong><span>${esc(projectStatusLabel(project.status))} · ${summary.stages.length?summary.progress+'%':'готовность не задана'}${responsible?' · '+esc(responsibleName(responsible)):''}</span><span>${esc(current?.name||'Текущий этап не определён')} · сдача ${esc(projectDate(project.plannedEndDate))}</span></span><b>${esc(summary.delay?`−${summary.delay} дн.`:summary.stages.length?'По графику':'Нет данных')}</b></button>`});
+    const projectRows=portfolioRows.slice(0,3).join('')+(portfolioRows.length>3?`<details class="dashboard-more"><summary>Ещё ${portfolioRows.length-3}</summary>${portfolioRows.slice(3).join('')}</details>`:'');
     const leadRows=leadPreview.map(x=>`<button class="dashboard-preview" data-home-lead="${esc(x.id)}"><span class="lead-avatar">◇</span><span class="grow"><strong>${esc(x.clientName)} · ${esc(x.projectName)}</strong><small>${esc(leadStatusLabels[x.status]||x.status)} · ${esc(leadSourceLabels[x.source]||x.source)}${x.designerId?' · '+esc(designerName(leadDesigner(x))):''}</small><small class="${leadOverdue(x)?'danger-text':''}">${esc(x.nextContactAt?designerContactDate(x.nextContactAt):'Следующий контакт не назначен')}</small></span></button>`).join('');
     const designerRows=`<div class="dashboard-mini-stats"><span><b>${referredDesigners.length}</b><small>передали заявки</small></span><span><b>${projectDesigners.length}</b><small>с объектами</small></span></div>`+(designerContacts.map(x=>`<button class="dashboard-preview" data-home-designer="${esc(x.id)}"><span class="master-avatar">${esc(designerName(x).slice(0,2).toUpperCase())}</span><span class="grow"><strong>${esc(designerName(x))}</strong><small>${esc(x.studio||designerStatusLabels[x.status]||'Дизайнер')}</small><small class="${designerOverdue(x)?'danger-text':''}">${esc(designerContactDate(x.nextContactAt))} · ${esc(x.nextAction||'Связаться')}</small></span></button>`).join('')||'<div class="empty compact-empty">Ближайших контактов пока нет</div>');
     const taskRows=taskPreview.map(x=>`<button class="dashboard-preview" data-open-project="${esc(x.projectId)}" data-section="tasks"><span class="priority-dot ${esc(x.priority)}"></span><span class="grow"><strong>${esc(x.title)}</strong><small>${esc(proj(x.projectId)?.name||'Объект')}${taskOwner(x)?' · '+esc(taskOwner(x)):''}</small><small class="${taskBucket(x,today)==='overdue'?'danger-text':''}">${esc(x.deadline?projectDate(x.deadline):'Без срока')} · ${esc(taskPriorityLabels[x.priority]||'Обычный')}</small></span></button>`).join('');
-    $('#app').innerHTML = `${pageHeader('ADMA · ОБЗОР','Главная','Что происходит в компании и что требует внимания',`<div class="dashboard-actions"><label>Финансы за<input id="dashboardPeriod" type="month" value="${esc(dashboardPeriod)}"></label><button id="homeAddProject" class="btn primary">+ Объект</button></div>`)}<section class="dashboard-metrics dashboard-kpis"><button class="card dashboard-metric" data-home-tab="projects"><small>Активные объекты</small><strong>${projects.length}</strong><span>${projects.filter(p=>scheduleSummary(p.id).current).length} сейчас в работе</span></button><button class="card dashboard-metric" data-home-tab="finance"><small>Прибыль объектов</small><strong>${money(finance.objectProfit)}</strong><span>${esc(monthLabel)}</span></button><button class="card dashboard-metric" data-home-tab="finance"><small>К возмещению</small><strong>${money(finance.due)}</strong><span>Не уменьшает прибыль</span></button><button class="card dashboard-metric" data-home-tab="finance"><small>Общие расходы</small><strong>${money(finance.general)}</strong><span>${esc(monthLabel)}</span></button><button class="card dashboard-metric featured" data-home-tab="finance"><small>Итоговая прибыль ADMA</small><strong>${money(finance.profit)}</strong><span>Прибыль объектов − общие расходы</span></button></section><section class="dashboard-columns dashboard-primary"><div class="card panel-card"><div class="section compact"><div><h2>Активные объекты</h2><p>Готовность, текущий этап и сроки</p></div><button class="btn secondary" data-home-tab="projects">Открыть все →</button></div><div class="activity-list">${projectRows||'<div class="empty">Активных объектов пока нет</div>'}</div></div><div class="card panel-card dashboard-attention"><div class="section compact"><h2>Требует внимания</h2><span class="badge ${attention.length?'pending':'paid'}">${attention.length}</span></div><div class="attention-list">${attentionHtml||'<div class="empty">Нет элементов, требующих внимания</div>'}</div></div></section><section class="dashboard-secondary"><div class="card panel-card"><div class="section compact"><div><h2>Заявки</h2><p>${newLeads.length} новых · ${activeLeads.length} активных · ${contracts.length} договоров · ${overdueLeads.length} просрочено</p></div><button class="btn secondary" data-home-tab="leads">Открыть все →</button></div><div class="dashboard-preview-list">${leadRows||'<div class="empty">Заявок пока нет</div>'}</div></div><div class="card panel-card"><div class="section compact"><div><h2>Задачи</h2><p>${taskCounts.overdue} просрочено · ${taskCounts.today} сегодня · ${taskCounts.upcoming} предстоит</p></div></div><div class="dashboard-preview-list">${taskRows||'<div class="empty">Активных задач пока нет</div>'}</div></div><div class="card panel-card"><div class="section compact"><div><h2>Дизайнеры</h2><p>${activeDesigners.length} активных · ${designerOverdues.length} контактов просрочено</p></div><button class="btn secondary" data-home-tab="designers">Открыть все →</button></div><div class="dashboard-preview-list">${designerRows||'<div class="empty">Ближайших контактов пока нет</div>'}</div></div></section><section class="card panel-card dashboard-finance"><div class="section compact"><div><h2>Финансы по объектам</h2><p>${esc(monthLabel)} · Чеки / Разное не вычитаются из прибыли</p></div><button class="btn secondary" data-home-tab="finance">Финансы →</button></div><div class="dashboard-finance-grid">${projects.length?projects.slice(0,6).map(project=>{const totals=projectFinanceTotals(project.id,dashboardPeriod);return `<button class="dashboard-finance-project" data-open-project="${esc(project.id)}" data-section="finance"><span><strong>${esc(project.name)}</strong><small>Прибыль</small></span><b>${money(totals.profit)}</b><span>К возмещению ${money(totals.due)}</span></button>`}).join(''):'<div class="empty">Нет активных объектов для сводки</div>'}</div></section>`;
+    const metric=(label,value,note,route,style='')=>`<button type="button" class="card dashboard-metric ${style}" data-home-tab="${route}"><small>${label}</small><strong>${value}</strong><span>${note}</span></button>`;
+    const stateText=name=>moduleState[name].status==='error'?'Не удалось загрузить':'Данные загружаются';
+    const empty=text=>`<div class="empty compact-empty">${text}</div>`;
+    const reportValue=value=>finance?money(value):'—';
+    const amountNote=finance?esc(monthLabel):stateText('finance');
+    const incomplete=['finance','operations','leads','designers'].filter(name=>moduleState[name].status!=='loaded');
+    const names={finance:'финансы',operations:'задачи',leads:'заявки',designers:'дизайнеры'};
+    const modulePanel=(name,title,subtitle,rows,fallback,tab)=>`<section class="card panel-card"><div class="section compact"><div><h2>${title}</h2><p>${moduleState[name].status==='loaded'?subtitle:stateText(name)}</p></div>${tab?`<button class="btn secondary" data-home-tab="${tab}" aria-label="Открыть раздел: ${title}">Все →</button>`:''}</div><div class="dashboard-preview-list">${moduleState[name].status==='loaded'?(rows||empty(fallback)):empty('Сводка пока недоступна')}</div></section>`;
+    const projectFinances=projects.slice(0,6).map(project=>{const totals=finance?projectFinanceTotals(project.id,dashboardPeriod):null;return `<button class="dashboard-finance-project" data-open-project="${esc(project.id)}" data-section="finance"><span><strong>${esc(project.name)}</strong><small>Прибыль за месяц</small></span><b>${reportValue(totals?.profit)}</b><span>К возмещению сейчас: ${money(outstanding(project.id))}</span></button>`}).join('');
+    $('#app').innerHTML = `${pageHeader('ADMA · ОБЗОР','Главная','Рабочая сводка на '+esc(new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',timeZone:'Europe/Moscow'}).format(new Date())),  '<div class="report-actions"><button data-add-check class="btn secondary">+ Чек</button><button id="homeAddProject" class="btn primary">+ Объект</button></div>' )}
+      <div class="work-overview">
+        <section class="dashboard-columns dashboard-primary" aria-label="Оперативная сводка">
+          <section class="card panel-card dashboard-attention">
+            <div class="section compact"><div><div class="report-eyebrow">На сегодня</div><h2>Требует внимания</h2></div><span class="attention-count" aria-label="Найдено: ${attentions.length}">${attentions.length}</span></div>
+            ${incomplete.length?`<p class="report-status" role="status">Сводка неполная: ${incomplete.map(n=>names[n]).join(', ')}.</p>`:''}
+            <div class="attention-list">${attentionHtml||empty(incomplete.length?'В загруженных разделах замечаний нет':'Нет элементов, требующих внимания')}</div>
+            ${attentions.length>10?'<small class="report-footnote">Показаны 10 самых приоритетных</small>':''}
+          </section>
+          <section class="card panel-card portfolio-panel"><div class="section compact"><div><div class="report-eyebrow">Портфель</div><h2>Активные объекты</h2></div><button class="btn secondary" data-home-tab="projects" aria-label="Открыть все объекты">Все →</button></div><div class="activity-list">${projectRows||empty('Активных объектов пока нет')}</div></section>
+        </section>
+        <section class="dashboard-kpis report-section" aria-labelledby="reportMonthTitle">
+          <div class="report-section-head"><div><div class="report-eyebrow">Управленческий учёт</div><h2 id="reportMonthTitle">Результат за месяц</h2></div><label class="report-period">Отчётный месяц<input id="dashboardPeriod" type="month" value="${esc(dashboardPeriod)}"></label></div>
+          <div class="report-metrics">
+            ${metric('Итоговая прибыль ADMA',reportValue(finance?.profit),finance?'Прибыль объектов − общие расходы':amountNote,'finance','report-result')}
+            ${metric('Прибыль объектов',reportValue(finance?.objectProfit),amountNote,'finance')}
+            ${metric('Общие расходы',reportValue(finance?.general),amountNote,'finance')}
+          </div>
+          <p class="cash-receipts"><span>Поступило по актам <small>По датам оплат заказчиков · отдельно от прибыли</small></span><strong>${finance?receiptMoney(receivedOnActsKopecks(dashboardPeriod)):'—'}</strong></p>
+          <div class="report-current"><div><div class="report-eyebrow">На текущую дату</div><p>Не зависит от выбранного месяца</p></div>
+            ${metric('К возмещению',money(outstanding()),'Незакрытые чеки за всё время','finance','balance-metric')}
+            ${metric('Активные объекты',projects.length,`${projects.filter(p=>scheduleSummary(p.id).current).length} с текущим этапом`,'projects','balance-metric')}
+          </div>
+        </section>
+        <section class="dashboard-secondary" aria-label="Контакты и задачи">
+          ${modulePanel('leads','Заявки',`${newLeads.length} новых · ${activeLeads.length} активных · ${contracts.length} договоров · ${overdueLeads.length} просрочено`,leadRows,'Заявок пока нет','leads')}
+          ${modulePanel('operations','Задачи',`${taskCounts.overdue} просрочено · ${taskCounts.today} сегодня · ${taskCounts.upcoming} предстоит`,taskRows,'Активных задач пока нет')}
+          ${modulePanel('designers','Дизайнеры',`${activeDesigners.length} активных · ${designerOverdues.length} контактов просрочено`,designerRows,'Ближайших контактов пока нет','designers')}
+        </section>
+        <section class="card panel-card dashboard-finance"><div class="section compact"><div><h2>Финансы по объектам</h2><p>${esc(monthLabel)} · Чеки / Разное не вычитаются из прибыли</p></div><button class="btn secondary" data-home-tab="finance">Финансы →</button></div><div class="dashboard-finance-grid">${projectFinances||empty('Нет активных объектов для сводки')}</div></section>
+      </div>`;
+    const check=document.querySelector('[data-add-check]');if(check)check.onclick=()=>openExpense();
     const add = document.getElementById('homeAddProject'); if (add) add.onclick = openProjectCreateCloud;
-    document.getElementById('dashboardPeriod').onchange=event=>{dashboardPeriod=event.target.value||new Date().toISOString().slice(0,7);renderHomeCloud()};
-    document.querySelectorAll('[data-home-tab]').forEach(button => button.onclick = () => navigateGlobal(button.dataset.homeTab));
+    document.getElementById('dashboardPeriod').onchange=event=>{dashboardPeriod=event.target.value||businessDate().slice(0,7);renderHomeCloud()};
+    document.querySelectorAll('[data-home-tab]').forEach(button => button.onclick = () => { if(button.dataset.homeTab==='finance'){globalFinanceSection='summary';globalFinancePeriod=dashboardPeriod}navigateGlobal(button.dataset.homeTab) });
     document.querySelectorAll('[data-open-project]').forEach(button => button.onclick = () => navigateProject(button.dataset.openProject, button.dataset.section || 'overview', button.dataset.financeSection || null));
     document.querySelectorAll('[data-home-lead]').forEach(button=>button.onclick=()=>openLeadDetails(button.dataset.homeLead));
     document.querySelectorAll('[data-home-designer]').forEach(button=>button.onclick=()=>openDesignerDetails(button.dataset.homeDesigner));
@@ -1032,41 +1178,51 @@
   const fileLink = item => item?.filePath ? `<button type="button" class="btn secondary" data-finance-file="${financeFileKind(item)}:${esc(item.id)}">Открыть файл</button>` : '';
   async function openFinanceFile(kind,id){const lists={act:state.acts,waybill:state.waybills,company_expense:state.companyExpenses},item=(lists[kind]||[]).find(x=>x.id===id);if(!item)return;try{if(!item.fileUrl||item.fileUrlExpiresAt<=Date.now()){const data=await financeApi('get_file_url',{kind,id});item.fileUrl=data.url||'';item.fileUrlExpiresAt=Date.now()+Math.max(0,Number(data.expires_in||3600)-60)*1000}if(!item.fileUrl)throw new Error('file_unavailable');if(tgApp?.openLink)tgApp.openLink(item.fileUrl);else window.open(item.fileUrl,'_blank','noopener')}catch(e){banner('Не удалось открыть файл: '+e.message,'error')}}
   const financeEmpty = text => `<div class="card empty">${esc(text)}</div>`;
-
   async function uploadFinanceFile(file,entity){
     if(!file)return null;const credentials=await AdmaAuth.credentials();
     return new Promise((resolve,reject)=>{const form=new FormData();for(const [key,value] of Object.entries(credentials))form.append(key,value);form.append('entity',entity);form.append('file',file,file.name);const xhr=new XMLHttpRequest();xhr.open('POST',SUPABASE_FUNCTIONS+'/finance-file-upload',true);xhr.timeout=45000;xhr.onload=()=>{let data={};try{data=JSON.parse(xhr.responseText||'{}')}catch{};if(xhr.status>=200&&xhr.status<300&&data.path)return resolve(data.path);reject(new Error(data.error||`HTTP_${xhr.status}`))};xhr.onerror=()=>reject(new Error('Ошибка загрузки файла'));xhr.ontimeout=()=>reject(new Error('Загрузка файла заняла слишком много времени'));xhr.send(form)});
   }
-  function dynamicDialog(id,title,body){let dlg=document.getElementById(id);if(!dlg){dlg=document.createElement('dialog');dlg.id=id;document.body.appendChild(dlg)}dlg.innerHTML=`<form class="finance-form"><div class="sheethead"><button type="button" data-close>Отмена</button><h2>${esc(title)}</h2><button class="btn primary">Сохранить</button></div>${body}</form>`;dlg.querySelector('[data-close]').onclick=()=>dlg.close();return dlg}
-  async function refreshFinance(message){await ensureModule('finance',true);banner(message,'ok')}
-
+  function dynamicDialog(id,title,body){let dlg=document.getElementById(id);if(!dlg){dlg=document.createElement('dialog');dlg.id=id;document.body.appendChild(dlg)}dlg.setAttribute('aria-labelledby',id+'Title');dlg.innerHTML=`<form class="finance-form"><div class="sheethead"><button type="button" data-close>Отмена</button><h2 id="${id}Title">${esc(title)}</h2><button class="btn primary">Сохранить</button></div>${body}</form>`;dlg.querySelector('[data-close]').onclick=()=>dlg.close();return dlg}
+  async function refreshFinance(message){
+    try{await ensureModule('finance',true);banner(message,'ok')}
+    catch{banner(message+'. Не удалось обновить список. Не повторяйте операцию; обновите раздел.','error')}
+  }
   function openActDialog(projectId,actId=''){
     const act=(state.acts||[]).find(x=>x.id===actId);const stages=stagesFor(projectId);
-    const dlg=dynamicDialog('actDlg',act?'Редактировать акт':'Новый акт',`<div class="grid"><label>Номер<input name="number" required maxlength="100" value="${esc(act?.number||'')}"></label><label>Дата<input name="date" type="date" required value="${esc(act?.date||new Date().toISOString().slice(0,10))}"></label></div><label>Название / описание<input name="title" required maxlength="300" value="${esc(act?.title||'')}"></label><div class="grid"><label>Этап<select name="stage"><option value="">Без этапа</option>${stages.map(s=>`<option value="${esc(s.id)}" ${act?.stageId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select></label><label>Сумма акта, ₽<input name="amount" type="number" min="0" step="0.01" required value="${act?.amount??''}"></label></div><label>Статус<select name="status">${Object.entries(actStatusLabels).map(([value,label])=>`<option value="${value}" ${act?.status===value?'selected':''}>${label}</option>`).join('')}</select></label><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(act||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(act?.comment||'')}</textarea></label>${act?'<button type="button" class="btn danger full-button" data-delete>Удалить акт</button>':''}`);
+    const dlg=dynamicDialog('actDlg',act?'Редактировать акт':'Новый акт',`<div class="grid"><label>Номер<input name="number" required maxlength="100" value="${esc(act?.number||'')}"></label><label>Дата<input name="date" type="date" required value="${esc(act?.date||businessDate())}"></label></div><label>Название / описание<input name="title" required maxlength="300" value="${esc(act?.title||'')}"></label><div class="grid"><label>Этап<select name="stage"><option value="">Без этапа</option>${stages.map(s=>`<option value="${esc(s.id)}" ${act?.stageId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select></label><label>Сумма акта, ₽<input name="amount" type="number" min="0" step="0.01" required value="${act?.amount??''}"></label></div><label>Статус<select name="status">${Object.entries(actStatusLabels).map(([value,label])=>`<option value="${value}" ${act?.status===value?'selected':''}>${label}</option>`).join('')}</select></label><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(act||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(act?.comment||'')}</textarea></label>${act?'<button type="button" class="btn danger full-button" data-delete>Удалить акт</button>':''}`);
     dlg.querySelector('form').onsubmit=async ev=>{ev.preventDefault();const form=ev.currentTarget,controls=[...form.querySelectorAll('input,select,textarea,button')];controls.forEach(x=>x.disabled=true);try{let filePath=act?.filePath||null;const file=form.elements.file.files?.[0];if(file)filePath=await uploadFinanceFile(file,'act');const data=await financeApi('save_act',{act:{id:act?.id,project_id:projectId,stage_id:form.elements.stage.value||null,number:form.elements.number.value,act_date:form.elements.date.value,title:form.elements.title.value,amount:Number(form.elements.amount.value),status:form.elements.status.value,file_path:filePath,comment:form.elements.comment.value}});patchMapped('acts',data.act,mapAct);dlg.close();render();banner(act?'Акт обновлён':'Акт добавлен','ok')}catch(e){banner('Не удалось сохранить акт: '+e.message,'error')}finally{controls.forEach(x=>x.disabled=false)}};
     const del=dlg.querySelector('[data-delete]');if(del)del.onclick=async()=>{if(!confirm(`Удалить акт №${act.number}?`))return;try{await financeApi('delete_act',{id:act.id});removeFromState('acts',act.id);state.actCosts=(state.actCosts||[]).filter(x=>x.actId!==act.id);state.actPayments=(state.actPayments||[]).filter(x=>x.actId!==act.id);dlg.close();render();banner('Акт удалён','ok')}catch(e){banner('Не удалось удалить акт: '+e.message,'error')}};dlg.showModal();
   }
   function openWaybillDialog(projectId,waybillId=''){
-    const item=(state.waybills||[]).find(x=>x.id===waybillId);const dlg=dynamicDialog('waybillDlg',item?'Редактировать накладную':'Новая накладная',`<div class="grid"><label>Номер<input name="number" required maxlength="100" value="${esc(item?.number||'')}"></label><label>Дата<input name="date" type="date" required value="${esc(item?.date||new Date().toISOString().slice(0,10))}"></label></div><label>Поставщик<input name="supplier" required maxlength="200" value="${esc(item?.supplier||'')}"></label><label>Описание<textarea name="description" rows="2" maxlength="2000">${esc(item?.description||'')}</textarea></label><div class="grid"><label>Сумма накладной, ₽<input name="amount" type="number" min="0" step="0.01" required value="${item?.amount??''}"></label><label>Статус<select name="status">${Object.entries(waybillStatusLabels).map(([value,label])=>`<option value="${value}" ${item?.status===value?'selected':''}>${label}</option>`).join('')}</select></label></div><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(item||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(item?.comment||'')}</textarea></label>${item?'<button type="button" class="btn danger full-button" data-delete>Удалить накладную</button>':''}`);
+    const item=(state.waybills||[]).find(x=>x.id===waybillId);const dlg=dynamicDialog('waybillDlg',item?'Редактировать накладную':'Новая накладная',`<div class="grid"><label>Номер<input name="number" required maxlength="100" value="${esc(item?.number||'')}"></label><label>Дата<input name="date" type="date" required value="${esc(item?.date||businessDate())}"></label></div><label>Поставщик<input name="supplier" required maxlength="200" value="${esc(item?.supplier||'')}"></label><label>Описание<textarea name="description" rows="2" maxlength="2000">${esc(item?.description||'')}</textarea></label><div class="grid"><label>Сумма накладной, ₽<input name="amount" type="number" min="0" step="0.01" required value="${item?.amount??''}"></label><label>Статус<select name="status">${Object.entries(waybillStatusLabels).map(([value,label])=>`<option value="${value}" ${item?.status===value?'selected':''}>${label}</option>`).join('')}</select></label></div><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(item||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(item?.comment||'')}</textarea></label>${item?'<button type="button" class="btn danger full-button" data-delete>Удалить накладную</button>':''}`);
     dlg.querySelector('form').onsubmit=async ev=>{ev.preventDefault();const form=ev.currentTarget,controls=[...form.querySelectorAll('input,select,textarea,button')];controls.forEach(x=>x.disabled=true);try{let filePath=item?.filePath||null;const file=form.elements.file.files?.[0];if(file)filePath=await uploadFinanceFile(file,'waybill');const data=await financeApi('save_waybill',{waybill:{id:item?.id,project_id:projectId,number:form.elements.number.value,waybill_date:form.elements.date.value,supplier:form.elements.supplier.value,description:form.elements.description.value,amount:Number(form.elements.amount.value),status:form.elements.status.value,file_path:filePath,comment:form.elements.comment.value}});patchMapped('waybills',data.waybill,mapWaybill);dlg.close();render();banner(item?'Накладная обновлена':'Накладная добавлена','ok')}catch(e){banner('Не удалось сохранить накладную: '+e.message,'error')}finally{controls.forEach(x=>x.disabled=false)}};
     const del=dlg.querySelector('[data-delete]');if(del)del.onclick=async()=>{if(!confirm(`Удалить накладную №${item.number}?`))return;try{await financeApi('delete_waybill',{id:item.id});removeFromState('waybills',item.id);state.waybillPayments=(state.waybillPayments||[]).filter(x=>x.waybillId!==item.id);dlg.close();render();banner('Накладная удалена','ok')}catch(e){banner('Не удалось удалить накладную: '+e.message,'error')}};dlg.showModal();
   }
   function openFinanceLineDialog(kind,parentId){
     const definitions={act_cost:['Выплата / расход по акту','add_act_cost','act_id'],act_payment:['Оплата заказчика','add_act_payment','act_id'],waybill_payment:['Оплата поставщику','add_waybill_payment','waybill_id']};const [title,action,key]=definitions[kind];
-    const dlg=dynamicDialog('financeLineDlg',title,`<div class="grid"><label>Дата<input name="date" type="date" required value="${new Date().toISOString().slice(0,10)}"></label><label>Сумма, ₽<input name="amount" type="number" min="0.01" step="0.01" required></label></div><label>Комментарий<textarea name="comment" rows="3" maxlength="1000"></textarea></label>`);
-    dlg.querySelector('form').onsubmit=async ev=>{ev.preventDefault();const form=ev.currentTarget,button=form.querySelector('.primary');button.disabled=true;try{await financeApi(action,{[key]:parentId,date:form.elements.date.value,amount:Number(form.elements.amount.value),comment:form.elements.comment.value});dlg.close();await refreshFinance('Операция добавлена')}catch(e){banner('Не удалось добавить операцию: '+e.message,'error')}finally{button.disabled=false}};dlg.showModal();
+    const dlg=dynamicDialog('financeLineDlg',title,`<div class="grid"><label>Дата<input name="date" type="date" required value="${businessDate()}"></label><label>Сумма, ₽<input name="amount" type="number" min="0.01" step="0.01" required></label></div><label>Комментарий<textarea name="comment" rows="3" maxlength="1000"></textarea></label>`);
+    const operationId=kind==='act_cost'?null:crypto.randomUUID();let submitting=false;
+    dlg.oncancel=e=>{if(submitting)e.preventDefault()};
+    dlg.querySelector('form').onsubmit=async ev=>{
+      ev.preventDefault();if(submitting)return;submitting=true;
+      const form=ev.currentTarget,controls=[...form.querySelectorAll('input,textarea,button')];
+      controls.forEach(x=>x.disabled=true);
+      try{
+        await financeApi(action,{[key]:parentId,date:form.elements.date.value,amount:Number(form.elements.amount.value),comment:form.elements.comment.value,...(operationId?{operation_id:operationId}:{})});
+      }catch(e){banner('Не удалось подтвердить операцию: '+e.message,'error');return}
+      finally{submitting=false;controls.forEach(x=>x.disabled=false)}
+      dlg.close();await refreshFinance('Операция добавлена');
+    };dlg.showModal();
   }
   async function deleteFinanceLine(action,id){if(!confirm('Удалить эту операцию?'))return;try{await financeApi(action,{id});await refreshFinance('Операция удалена')}catch(e){banner('Не удалось удалить операцию: '+e.message,'error')}}
-
   function renderActs(projectId,content,isArchived){
-    const acts=actsFor(projectId);content.innerHTML=`<div class="section"><div><h2>Акты</h2><p class="muted">Прибыль = сумма акта − выплаты мастерам и связанные расходы</p></div>${!isArchived?'<button id="addAct" class="btn primary">+ Акт</button>':''}</div><div class="finance-list">${acts.length?acts.map(a=>{const costs=actCostsFor(a.id),payments=actPaymentsFor(a.id);return `<article class="card finance-record"><div class="finance-record-head"><div><span class="badge ${statusBadge(a.status)}">${esc(actStatusLabels[a.status]||a.status)}</span><h3>Акт №${esc(a.number)} · ${esc(a.title)}</h3><p class="muted">${fmt(a.date)}${a.stageId?' · '+esc((state.stages||[]).find(s=>s.id===a.stageId)?.name||'Этап'):''}</p></div><button class="btn secondary" data-edit-act="${esc(a.id)}">Редактировать</button></div><div class="finance-values"><div><small>Сумма</small><strong>${money(a.amount)}</strong></div><div><small>Оплачено заказчиком</small><strong>${money(actPaid(a.id))}</strong></div><div><small>Выплаты / расходы</small><strong>${money(actCost(a.id))}</strong></div><div class="profit"><small>Прибыль</small><strong>${money(actProfit(a))}</strong></div></div><div class="finance-actions"><button class="btn secondary" data-act-payment="${esc(a.id)}">+ Оплата заказчика</button><button class="btn secondary" data-act-cost="${esc(a.id)}">+ Выплата / расход</button>${fileLink(a)}</div>${payments.length||costs.length?`<div class="finance-lines">${payments.map(x=>`<div><span>Оплата заказчика · ${fmt(x.date)}</span><strong>${money(x.amount)}</strong><button data-delete-act-payment="${esc(x.id)}">×</button></div>`).join('')}${costs.map(x=>`<div><span>Выплата / расход · ${fmt(x.date)}${x.description?' · '+esc(x.description):''}</span><strong>− ${money(x.amount)}</strong><button data-delete-act-cost="${esc(x.id)}">×</button></div>`).join('')}</div>`:''}</article>`}).join(''):financeEmpty('Актов по этому объекту пока нет')}</div>`;
+    const acts=actsFor(projectId);content.innerHTML=`<div class="section"><div><h2>Акты</h2><p class="muted">Прибыль = сумма акта − выплаты мастерам и связанные расходы</p></div>${!isArchived?'<button id="addAct" class="btn primary">+ Акт</button>':''}</div><div class="finance-list">${acts.length?acts.map(a=>{const costs=actCostsFor(a.id),payments=actPaymentsFor(a.id);return `<article class="card finance-record"><div class="finance-record-head"><div><span class="badge ${statusBadge(a.status)}">${esc(actStatusLabels[a.status]||a.status)}</span><h3>Акт №${esc(a.number)} · ${esc(a.title)}</h3><p class="muted">${fmt(a.date)}${a.stageId?' · '+esc((state.stages||[]).find(s=>s.id===a.stageId)?.name||'Этап'):''}</p></div><button class="btn secondary" data-edit-act="${esc(a.id)}">Редактировать</button></div><div class="finance-values"><div><small>Сумма</small><strong>${money(a.amount)}</strong></div><div><small>Оплачено заказчиком</small><strong>${money(actPaid(a.id))}</strong></div><div><small>Выплаты / расходы</small><strong>${money(actCost(a.id))}</strong></div><div class="profit"><small>Прибыль</small><strong>${money(actProfit(a))}</strong></div></div><div class="finance-actions"><button class="btn secondary" data-act-payment="${esc(a.id)}">+ Оплата заказчика</button><button class="btn secondary" data-act-cost="${esc(a.id)}">+ Выплата / расход</button>${fileLink(a)}</div>${payments.length||costs.length?`<div class="finance-lines">${payments.map(x=>`<div><span>Оплата заказчика · ${fmt(x.date)}</span><strong>${money(x.amount)}</strong><button aria-label="Удалить оплату заказчика" data-delete-act-payment="${esc(x.id)}">×</button></div>`).join('')}${costs.map(x=>`<div><span>Выплата / расход · ${fmt(x.date)}${x.description?' · '+esc(x.description):''}</span><strong>− ${money(x.amount)}</strong><button aria-label="Удалить выплату или расход" data-delete-act-cost="${esc(x.id)}">×</button></div>`).join('')}</div>`:''}</article>`}).join(''):financeEmpty('Актов по этому объекту пока нет')}</div>`;
     const add=content.querySelector('#addAct');if(add)add.onclick=()=>openActDialog(projectId);content.querySelectorAll('[data-edit-act]').forEach(b=>b.onclick=()=>openActDialog(projectId,b.dataset.editAct));content.querySelectorAll('[data-act-payment]').forEach(b=>b.onclick=()=>openFinanceLineDialog('act_payment',b.dataset.actPayment));content.querySelectorAll('[data-act-cost]').forEach(b=>b.onclick=()=>openFinanceLineDialog('act_cost',b.dataset.actCost));content.querySelectorAll('[data-delete-act-payment]').forEach(b=>b.onclick=()=>deleteFinanceLine('delete_act_payment',b.dataset.deleteActPayment));content.querySelectorAll('[data-delete-act-cost]').forEach(b=>b.onclick=()=>deleteFinanceLine('delete_act_cost',b.dataset.deleteActCost));
   }
   function renderWaybills(projectId,content,isArchived){
-    const items=waybillsFor(projectId);content.innerHTML=`<div class="section"><div><h2>Накладные</h2><p class="muted">Прибыль = сумма накладной − оплаты поставщику и доставки</p></div>${!isArchived?'<button id="addWaybill" class="btn primary">+ Накладная</button>':''}</div><div class="finance-list">${items.length?items.map(w=>{const paid=waybillPaid(w.id),remaining=Math.max(0,w.amount-paid),payments=waybillPaymentsFor(w.id);return `<article class="card finance-record"><div class="finance-record-head"><div><span class="badge ${statusBadge(w.status)}">${esc(waybillStatusLabels[w.status]||w.status)}</span><h3>Накладная №${esc(w.number)} · ${esc(w.supplier)}</h3><p class="muted">${fmt(w.date)}${w.description?' · '+esc(w.description):''}</p></div><button class="btn secondary" data-edit-waybill="${esc(w.id)}">Редактировать</button></div><div class="finance-values"><div><small>Сумма</small><strong>${money(w.amount)}</strong></div><div><small>Оплачено</small><strong>${money(paid)}</strong></div><div><small>Остаток</small><strong>${money(remaining)}</strong></div><div class="profit"><small>Прибыль</small><strong>${money(waybillProfit(w))}</strong></div></div><div class="finance-actions"><button class="btn secondary" data-waybill-payment="${esc(w.id)}">+ Оплата поставщику</button>${fileLink(w)}</div>${payments.length?`<div class="finance-lines">${payments.map(x=>`<div><span>${fmt(x.date)}${x.comment?' · '+esc(x.comment):''}</span><strong>− ${money(x.amount)}</strong><button data-delete-waybill-payment="${esc(x.id)}">×</button></div>`).join('')}</div>`:''}</article>`}).join(''):financeEmpty('Накладных по этому объекту пока нет')}</div>`;
+    const items=waybillsFor(projectId);content.innerHTML=`<div class="section"><div><h2>Накладные</h2><p class="muted">Прибыль = сумма накладной − оплаты поставщику и доставки</p></div>${!isArchived?'<button id="addWaybill" class="btn primary">+ Накладная</button>':''}</div><div class="finance-list">${items.length?items.map(w=>{const paid=waybillPaid(w.id),remaining=Math.max(0,w.amount-paid),payments=waybillPaymentsFor(w.id);return `<article class="card finance-record"><div class="finance-record-head"><div><span class="badge ${statusBadge(w.status)}">${esc(waybillStatusLabels[w.status]||w.status)}</span><h3>Накладная №${esc(w.number)} · ${esc(w.supplier)}</h3><p class="muted">${fmt(w.date)}${w.description?' · '+esc(w.description):''}</p></div><button class="btn secondary" data-edit-waybill="${esc(w.id)}">Редактировать</button></div><div class="finance-values"><div><small>Сумма</small><strong>${money(w.amount)}</strong></div><div><small>Оплачено</small><strong>${money(paid)}</strong></div><div><small>Остаток</small><strong>${money(remaining)}</strong></div><div class="profit"><small>Прибыль</small><strong>${money(waybillProfit(w))}</strong></div></div><div class="finance-actions"><button class="btn secondary" data-waybill-payment="${esc(w.id)}">+ Оплата поставщику</button>${fileLink(w)}</div>${payments.length?`<div class="finance-lines">${payments.map(x=>`<div><span>${fmt(x.date)}${x.comment?' · '+esc(x.comment):''}</span><strong>− ${money(x.amount)}</strong><button aria-label="Удалить оплату поставщику" data-delete-waybill-payment="${esc(x.id)}">×</button></div>`).join('')}</div>`:''}</article>`}).join(''):financeEmpty('Накладных по этому объекту пока нет')}</div>`;
     const add=content.querySelector('#addWaybill');if(add)add.onclick=()=>openWaybillDialog(projectId);content.querySelectorAll('[data-edit-waybill]').forEach(b=>b.onclick=()=>openWaybillDialog(projectId,b.dataset.editWaybill));content.querySelectorAll('[data-waybill-payment]').forEach(b=>b.onclick=()=>openFinanceLineDialog('waybill_payment',b.dataset.waybillPayment));content.querySelectorAll('[data-delete-waybill-payment]').forEach(b=>b.onclick=()=>deleteFinanceLine('delete_waybill_payment',b.dataset.deleteWaybillPayment));
   }
-
   function renderProjectFinance(p) {
     const arr = [...expensesFor(p.id)].sort((a, b) => b.date.localeCompare(a.date));
     const isArchived = p.status === 'archived';
@@ -1100,7 +1256,7 @@
     const pick = document.getElementById('pdfPickPending');
     if (pick) pick.onclick = () => openPdfSelection(p.id);
     const renderFilteredChecks=()=>{const from=document.getElementById('checkFrom').value,to=document.getElementById('checkTo').value,category=document.getElementById('checkCategory').value;const filtered=arr.filter(x=>(!from||x.date>=from)&&(!to||x.date<=to)&&(!category||x.category===category));document.getElementById('checkFilteredTotal').textContent=`Итого: ${money(totalAmounts(filtered))}`;const list=$('#list');list.innerHTML='';renderExpenses(filtered,list)};
-    ['checkFrom','checkTo','checkCategory'].forEach(id=>document.getElementById(id).onchange=renderFilteredChecks);renderFilteredChecks();
+    bindFinanceFilters(content,'check','checks:'+p.id,renderFilteredChecks);
   }
 
   async function uploadProjectFile(file, fields) {
@@ -1468,13 +1624,7 @@
     if (archive) archive.onclick = () => setProjectArchivedCloud(p.id, !isArchived);
     const operation = document.getElementById('objectOperation');
     if (operation) operation.onclick = () => openExpense(p.id);
-    const requiredModule=projectSection==='finance'?'finance':projectSection==='team'?'masters':['documents','tasks','photos'].includes(projectSection)?'operations':null;
-    if(requiredModule&&moduleState[requiredModule].status!=='loaded'){
-      const entry=moduleState[requiredModule];
-      $('#projectSection').innerHTML=`<div class="card empty">${entry.status==='error'?'Не удалось загрузить раздел.':'Загружаем данные раздела…'}${entry.status==='error'?'<br><button class="btn secondary" id="retryProjectModule">Повторить</button>':''}</div>`;
-      const retry=document.getElementById('retryProjectModule');if(retry)retry.onclick=()=>ensureModule(requiredModule,true).catch(()=>{});
-      if(entry.status==='idle')ensureModule(requiredModule).catch(()=>{});
-    }
+    if (sectionLoadGate($('#projectSection'),routeModules())) { /* navigation stays available */ }
     else if (projectSection === 'overview') renderProjectOverview(p);
     else if (projectSection === 'schedule') renderProjectSchedule(p);
     else if (projectSection === 'finance') renderProjectFinance(p);
@@ -1627,20 +1777,19 @@
   }
 
   function openCompanyExpenseDialog(expenseId=''){
-    const item=(state.companyExpenses||[]).find(x=>x.id===expenseId);const dlg=dynamicDialog('companyExpenseDlg',item?'Редактировать общий расход':'Новый общий расход',`<div class="grid"><label>Дата<input name="date" type="date" required value="${esc(item?.date||new Date().toISOString().slice(0,10))}"></label><label>Сумма, ₽<input name="amount" type="number" min="0.01" step="0.01" required value="${item?.amount??''}"></label></div><label>Категория<select name="category">${Object.entries(companyCategoryLabels).map(([value,label])=>`<option value="${value}" ${item?.category===value?'selected':''}>${label}</option>`).join('')}</select></label><label>Описание<input name="description" required maxlength="1000" value="${esc(item?.description||'')}"></label><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(item||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(item?.comment||'')}</textarea></label>${item?'<button type="button" class="btn danger full-button" data-delete>Удалить общий расход</button>':''}`);
+    const item=(state.companyExpenses||[]).find(x=>x.id===expenseId);const dlg=dynamicDialog('companyExpenseDlg',item?'Редактировать общий расход':'Новый общий расход',`<div class="grid"><label>Дата<input name="date" type="date" required value="${esc(item?.date||businessDate())}"></label><label>Сумма, ₽<input name="amount" type="number" min="0.01" step="0.01" required value="${item?.amount??''}"></label></div><label>Категория<select name="category">${Object.entries(companyCategoryLabels).map(([value,label])=>`<option value="${value}" ${item?.category===value?'selected':''}>${label}</option>`).join('')}</select></label><label>Описание<input name="description" required maxlength="1000" value="${esc(item?.description||'')}"></label><label>Файл PDF / фото<input name="file" type="file" accept="application/pdf,image/jpeg,image/png,image/webp"></label>${fileLink(item||{})}<label>Комментарий<textarea name="comment" rows="3" maxlength="4000">${esc(item?.comment||'')}</textarea></label>${item?'<button type="button" class="btn danger full-button" data-delete>Удалить общий расход</button>':''}`);
     dlg.querySelector('form').onsubmit=async ev=>{ev.preventDefault();const form=ev.currentTarget,controls=[...form.querySelectorAll('input,select,textarea,button')];controls.forEach(x=>x.disabled=true);try{let filePath=item?.filePath||null;const file=form.elements.file.files?.[0];if(file)filePath=await uploadFinanceFile(file,'company-expense');const data=await financeApi('save_company_expense',{expense:{id:item?.id,expense_date:form.elements.date.value,amount:Number(form.elements.amount.value),category:form.elements.category.value,description:form.elements.description.value,comment:form.elements.comment.value,file_path:filePath}});patchMapped('companyExpenses',data.expense,mapCompanyExpense);dlg.close();render();banner(item?'Общий расход обновлён':'Общий расход добавлен','ok')}catch(e){banner('Не удалось сохранить расход: '+e.message,'error')}finally{controls.forEach(x=>x.disabled=false)}};
     const del=dlg.querySelector('[data-delete]');if(del)del.onclick=async()=>{if(!confirm('Удалить общий расход?'))return;try{await financeApi('delete_company_expense',{id:item.id});removeFromState('companyExpenses',item.id);dlg.close();render();banner('Общий расход удалён','ok')}catch(e){banner('Не удалось удалить расход: '+e.message,'error')}};dlg.showModal();
   }
   function renderCompanyExpenses(content){
     const items=[...(state.companyExpenses||[])].sort((a,b)=>b.date.localeCompare(a.date));content.innerHTML=`<div class="section"><div><h2>Общие расходы ADMA</h2><p class="muted">Не связаны с объектами и уменьшают только прибыль компании</p></div><button id="addCompanyExpense" class="btn primary">+ Расход</button></div><div class="card finance-filters"><label>С даты<input id="generalFrom" type="date"></label><label>По дату<input id="generalTo" type="date"></label><label>Категория<select id="generalCategory"><option value="">Все категории</option>${Object.entries(companyCategoryLabels).map(([value,label])=>`<option value="${value}">${label}</option>`).join('')}</select></label><strong id="generalTotal"></strong></div><div id="generalList" class="finance-list"></div>`;
     const draw=()=>{const from=content.querySelector('#generalFrom').value,to=content.querySelector('#generalTo').value,category=content.querySelector('#generalCategory').value;const filtered=items.filter(x=>(!from||x.date>=from)&&(!to||x.date<=to)&&(!category||x.category===category));content.querySelector('#generalTotal').textContent=`Итого: ${money(totalAmounts(filtered))}`;content.querySelector('#generalList').innerHTML=filtered.length?filtered.map(x=>`<button class="card finance-record compact-record" data-company-expense="${esc(x.id)}"><span><strong>${esc(x.description)}</strong><small>${fmt(x.date)} · ${esc(companyCategoryLabels[x.category]||x.category)} · ${esc(x.authorName)}</small></span><strong>${money(x.amount)}</strong></button>`).join(''):financeEmpty('За выбранный период расходов нет')};
-    content.querySelector('#addCompanyExpense').onclick=()=>openCompanyExpenseDialog();['generalFrom','generalTo','generalCategory'].forEach(id=>content.querySelector('#'+id).onchange=draw);draw();content.querySelector('#generalList').onclick=e=>{const row=e.target.closest('[data-company-expense]');if(row)openCompanyExpenseDialog(row.dataset.companyExpense)};
+    content.querySelector('#addCompanyExpense').onclick=()=>openCompanyExpenseDialog();bindFinanceFilters(content,'general','general',draw);content.querySelector('#generalList').onclick=e=>{const row=e.target.closest('[data-company-expense]');if(row)openCompanyExpenseDialog(row.dataset.companyExpense)};
   }
-
   function renderGlobalFinanceCloud() {
     const pendingExpenses = state.expenses.filter(pending).sort((a, b) => b.date.localeCompare(a.date));
-    const projects = activeProjects();
-    $('#app').innerHTML = `${pageHeader('ADMA · ФИНАНСЫ', 'Финансы', 'Агрегированная картина компании без дублирования финансов объектов')}${sectionTabs([['summary', 'Сводка'], ['general', 'Общие расходы']], globalFinanceSection, 'data-global-finance-section')}<div id="globalFinanceContent"></div>`;
+    $('#app').innerHTML = `${pageHeader('ADMA · ФИНАНСЫ', 'Финансы', 'Прибыль компании, общие расходы и возмещения от заказчиков',canManageProjects()?'<button data-add-check class="btn secondary">+ Чек</button>':'')}${sectionTabs([['summary', 'Сводка'], ['general', 'Общие расходы']], globalFinanceSection, 'data-global-finance-section')}<div id="globalFinanceContent"></div>`;
+    const check=document.querySelector('[data-add-check]');if(check)check.onclick=()=>openExpense();
     document.querySelectorAll('[data-global-finance-section]').forEach(button => button.onclick = () => { globalFinanceSection = button.dataset.globalFinanceSection; render(); });
     const content = document.getElementById('globalFinanceContent');
     if(!canManageProjects()){content.innerHTML=financeEmpty('Финансовая сводка ADMA доступна владельцу и партнёру');return}
@@ -1648,12 +1797,27 @@
       renderCompanyExpenses(content);
       return;
     }
-    const totals=companyFinanceTotals();content.innerHTML = `<section class="dashboard-metrics"><div class="card dashboard-metric"><small>Прибыль объектов</small><strong>${money(totals.objectProfit)}</strong><span>${projects.length} активных объектов</span></div><button class="card dashboard-metric" data-open-general><small>Общие расходы ADMA</small><strong>${money(totals.general)}</strong><span>${(state.companyExpenses||[]).length} записей</span></button><div class="card dashboard-metric"><small>К возмещению</small><strong>${money(totals.due)}</strong><span>${pendingExpenses.length} незакрытых расходов</span></div><div class="card dashboard-metric featured"><small>Итоговая прибыль ADMA</small><strong>${money(totals.profit)}</strong><span>Прибыль объектов − общие расходы</span></div></section><section class="card finance-formula"><strong>Единый расчёт</strong><p>${money(totals.objectProfit)} − ${money(totals.general)} = <b>${money(totals.profit)}</b></p><p class="muted">Чеки / Разное объектов не вычитаются повторно.</p></section><section class="card panel-card global-finance-list"><div class="section compact"><div><h2>Чеки / Разное к компенсации</h2><p class="muted">PDF формируется внутри нужного объекта</p></div></div><div id="list"></div></section>`;
-    const openGeneral=content.querySelector('[data-open-general]');if(openGeneral)openGeneral.onclick=()=>{globalFinanceSection='general';render()};
-    renderExpenses(pendingExpenses, content.querySelector('#list'));
+    const period = globalFinancePeriod === null ? businessDate().slice(0,7) : globalFinancePeriod;
+    const totals=companyFinanceTotals(period), generalCount=(state.companyExpenses||[]).filter(x=>inMonth(x.date,period)).length;
+    content.innerHTML=`<div class="finance-workspace"><section class="report-section" aria-labelledby="financeTitle">
+      <div class="report-section-head"><div><div class="report-eyebrow">Управленческий учёт · ${esc(reportMonthLabel(period))}</div><h2 id="financeTitle">${period?'Результат за месяц':'Результат за всё время'}</h2></div>
+        <div class="finance-period-controls"><label class="report-period">Отчётный месяц<input id="financePeriod" type="month" value="${esc(period)}"></label>
+          <button class="btn secondary" id="financeAllTime" aria-pressed="${!period}">За всё время</button></div></div>
+      <div class="report-metrics">
+        <div class="card dashboard-metric report-result"><small>Итоговая прибыль ADMA</small><strong>${money(totals.profit)}</strong><span>Прибыль объектов − общие расходы</span></div>
+        <div class="card dashboard-metric"><small>Прибыль объектов</small><strong>${money(totals.objectProfit)}</strong><span>По датам актов и накладных</span></div>
+        <button class="card dashboard-metric" data-open-general><small>Общие расходы ADMA</small><strong>${money(totals.general)}</strong><span>Записей: ${generalCount} · открыть реестр →</span></button>
+      </div><p class="cash-receipts"><span>Поступило по актам <small>По датам оплат заказчиков · отдельно от прибыли</small></span><strong>${receiptMoney(receivedOnActsKopecks(period))}</strong></p><p class="report-footnote">Прибыль считается по документам, а не по поступлениям денег. Чеки / Разное не вычитаются.</p>
+    </section>
+    <section class="card panel-card global-finance-list"><div class="section compact"><div><div class="report-eyebrow">На текущую дату · все периоды</div><h2>Чеки / Разное к компенсации</h2><p>Незакрытые расходы: ${pendingExpenses.length}. PDF для заказчика доступен в финансах объекта.</p></div><div class="outstanding-total"><small>К возмещению</small><strong>${money(totals.due)}</strong></div></div><div id="list"></div></section></div>`;
+    content.querySelector('#financePeriod').onchange=e=>{globalFinancePeriod=e.target.value;render()};
+    content.querySelector('#financeAllTime').onclick=()=>{globalFinancePeriod='';render()};
+    content.querySelector('[data-open-general]').onclick=()=>{const [year,month]=period.split('-').map(Number);financeRegisterFilters.set('general',{From:period?period+'-01':'',To:period?period+'-'+new Date(Date.UTC(year,month,0)).getUTCDate():'',Category:''});globalFinanceSection='general';render()};
+    if(pendingExpenses.length)renderExpenses(pendingExpenses,content.querySelector('#list'));
+    else content.querySelector('#list').innerHTML=financeEmpty('Нет расходов, ожидающих компенсации.');
   }
-
   function installFinanceHandlers() {
+    const quickAdd=document.getElementById('fab');if(quickAdd){quickAdd.setAttribute('aria-label','Добавить расход по объекту');quickAdd.onclick=()=>openExpense(state.project)}
     if(!document.body.dataset.financeFileHandler){document.body.dataset.financeFileHandler='1';document.addEventListener('click',event=>{const button=event.target.closest?.('[data-finance-file]');if(!button)return;event.preventDefault();const [kind,id]=button.dataset.financeFile.split(':');openFinanceFile(kind,id)})}
     const originalOpenExpense = openExpense;
     openExpense = function(pid) {
@@ -1664,16 +1828,14 @@
       if (requested?.status === 'archived') { banner('Архивный объект доступен только для просмотра', 'error'); return; }
       if (!active.length) { state.project = null; state.tab = 'projects'; render(); banner('Сначала создай активный объект', 'error'); return; }
       const all = state.projects;
-      try { state.projects = active; return originalOpenExpense(pid); } finally { state.projects = all; }
+      try { state.projects = active; const result=originalOpenExpense(pid); eDate.value=businessDate(); return result; } finally { state.projects = all; }
     };
-
     const originalEditExpense = editExpense;
     editExpense = function(i) {
       if (savingExpense) return;
       clearSelectedReceipt();
       return originalEditExpense(i);
     };
-
     eReceipt.onchange = async () => {
       const file = eReceipt.files?.[0];
       if (!file) return;
@@ -1705,28 +1867,28 @@
       const controls = [...expenseForm.querySelectorAll('input,select,textarea,button')];
       const disabled = controls.map(el => el.disabled);
       controls.forEach(el => el.disabled = true);
-      const expenseId = editingExpenseId;
+      const expenseId = editingExpenseId; let committed=false;
       try {
         let payload = expensePayload();
         payload = await attachNewReceipt(payload);
         banner(editingExpenseId ? 'Сохраняю изменения…' : 'Сохраняю расход…');
         const previous=expenseId?state.expenses.find(x=>x.id===expenseId):null;
         const data=expenseId?await api('update_expense', { expense: payload }):await api('create_expense', { expense: payload });
+        committed=true;
         const mapped=patchMapped('expenses',data.expense,mapExpense);if(previous?.author&&!data.expense.author)mapped.author=previous.author;
         editingExpenseId = null;
         state.receipt = null;
         clearSelectedReceipt();
         expenseDlg.close();
-        save();render();
+        render();
         banner(payload.receipt_path ? 'Сохранено в облаке вместе с чеком' : 'Сохранено в облаке', 'ok');
-      } catch (e) { console.error(e); banner('Не удалось сохранить расход: ' + e.message, 'error'); }
+      } catch (e) { if(committed){editingExpenseId=null;expenseDlg.close();banner('Расход сохранён в облаке. Не удалось обновить экран; не добавляйте расход повторно.','error')}else banner('Не удалось сохранить расход: ' + e.message, 'error'); }
       finally {
         savingExpense = false;
         controls.forEach((el, i) => el.disabled = disabled[i]);
       }
     };
     expenseDlg.addEventListener('cancel', ev => { if (savingExpense) ev.preventDefault(); });
-
     const originalDetails = details;
     details = function(i) {
       const cached=state.expenses.find(x=>x.id===i);if(cached?.receipt&&cached.receiptExpiresAt<=Date.now())cached.receipt=null;
@@ -1767,7 +1929,7 @@
           banner('Отмечаю компенсацию…');
           const data=await api('mark_reimbursed', { id: i });patchMapped('expenses',data.expense,mapExpense);
           detailDlg.close();
-          save();render();
+          render();
           banner('Компенсация отмечена', 'ok');
         } catch (e) { banner('Ошибка: ' + e.message, 'error'); }
       };
@@ -1777,7 +1939,7 @@
           banner('Удаляю расход…');
           await api('delete_expense', { id: i });removeFromState('expenses',i);
           detailDlg.close();
-          save();render();
+          render();
           banner('Расход и его чек удалены', 'ok');
         } catch (e) { banner('Ошибка: ' + e.message, 'error'); }
       };
@@ -1886,15 +2048,13 @@
   }
 
   function renderFallbackCloud() {
-    const moduleByTab={finance:'finance',masters:'masters',designers:'designers',leads:'leads',knowledge:'knowledge'};
-    const moduleName=moduleByTab[state.tab];
-    if(moduleName&&moduleState[moduleName].status!=='loaded'){
-      const entry=moduleState[moduleName];
-      $('#app').innerHTML=`${pageHeader('ADMA',globalTabLabels[state.tab]||'Раздел','Загрузка данных')}<div class="card empty">${entry.status==='error'?'Не удалось загрузить раздел. Повторите попытку.':'Загружаем данные…'}${entry.status==='error'?`<br><button class="btn secondary" id="retryModule">Повторить</button>`:''}</div>`;
-      const retry=document.getElementById('retryModule');if(retry)retry.onclick=()=>ensureModule(moduleName,true).catch(()=>{});
-      if(entry.status==='idle')ensureModule(moduleName).catch(()=>{});
+    const adminPage=['finance','masters','designers','leads','knowledge'].includes(state.tab);
+    const heading=()=>pageHeader('ADMA',globalTabLabels[state.tab]||'Раздел','');
+    if(adminPage && !canManageProjects()) {
+      $('#app').innerHTML=heading()+moduleScreen('◇','Доступ ограничен','Этот раздел доступен владельцу и партнёру. Назначенные вам объекты доступны в разделе «Объекты».');
       return;
     }
+    if(adminPage && sectionLoadGate($('#app'),routeModules(),heading())) return;
     if (state.tab === 'finance') return renderGlobalFinanceCloud();
     if (state.tab === 'masters') return renderMastersCloud();
     if (state.tab === 'designers') return renderDesignersCloud();
@@ -1926,7 +2086,22 @@
     renderProject = renderProjectCloud;
     renderDue = renderDueCloud;
     const baseRender = render;
-    render = function() { baseRender(); syncAppChrome(); syncRouteHash(); };
+    render = function() {
+      if(!cloudReady) return;
+      const route=routeHash(), names=routeModules();
+      if(renderedRoute!==route) {
+        renderedRoute=route; filtersTouched=false;
+        requestRouteData(names);
+      }
+      viewBehind=false;
+      baseRender(); syncAppChrome(); syncRouteHash(); syncDataStatus();
+    };
+    document.addEventListener('input',e=>{if(e.target.closest('#app'))filtersTouched=true},true);
+    document.addEventListener('change',e=>{if(e.target.closest('#app'))filtersTouched=true},true);
+    window.addEventListener('focus',revalidateVisible);
+    window.addEventListener('online',revalidateVisible);
+    document.addEventListener('visibilitychange',revalidateVisible);
+    bindPayerControl();
     window.addEventListener('hashchange', () => { applyHashRoute(); render(); });
     installProjectHandlers();
     installFinanceHandlers();
@@ -2006,25 +2181,17 @@
         const auth = await post('telegram-auth', { initData });
         if (!auth.user?.is_active) throw new Error('not_approved');
       }
-      const cloud = await api('load');
-      currentUser = cloud.current_user;
-      state.projects = (cloud.projects || []).map(mapProject);
-      state.expenses = (cloud.expenses || []).map(mapExpense);
-      state.stages = (cloud.stages || []).map(mapStage);
+      await ensureModule('core',true);
       state.project = null;
-      // Web accounts never auto-import another user's local cache.
-      save();
+      // The authenticated cloud response is canonical; optional old cache cleanup
+      // must never turn a successful load/write into a reported server failure.
+      AdmaAuth.clearFinancialCache();
       cloudReady = true;
       installCloudHandlers();
       delete document.body.dataset.locked;
       applyHashRoute();
+      document.getElementById('cloudBanner')?.remove();
       render();
-      banner('Облако подключено · ' + roleLabel(currentUser.role), 'ok');
-      const background=['finance','masters','operations','designers','leads','knowledge'];
-      Promise.allSettled(background.map(name=>ensureModule(name))).then(results=>{
-        dashboardLoadErrors=results.flatMap((result,index)=>result.status==='rejected'?[globalTabLabels[background[index]]||background[index]]:[]);
-        if(dashboardLoadErrors.length)banner(`Не загрузились: ${dashboardLoadErrors.join(', ')}. Остальные данные доступны.`,'error');
-      });
     } catch (e) {
       if (!initData) {
         if (['invalid_session','session_required','not_approved','not_registered'].includes(e.message)) AdmaAuth.forget();

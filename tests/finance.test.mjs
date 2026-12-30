@@ -16,6 +16,6 @@ test('stage 4 migration is additive and protects every finance table',()=>{
 
 test('profit formulas exclude checks and subtract company expenses once',()=>{
   assert.match(cloud,/profit:actsProfit\+waybillsProfit/);
-  assert.match(cloud,/profit:objectProfit-general/);
+  assert.match(cloud,/profit:\(objectCents-generalCents\)\/100/);
   assert.match(cloud,/Чеки \/ Разное не вычитаются/);
 });

@@ -8,7 +8,7 @@ const styles=readFileSync(new URL('../styles.css',import.meta.url),'utf8');
 test('dashboard reuses canonical finance and schedule calculations',()=>{
   assert.match(cloud,/function projectFinanceTotals\(projectId, month = ''\)/);
   assert.match(cloud,/function companyFinanceTotals\(month = ''\)/);
-  assert.match(cloud,/profit:objectProfit-general/);
+  assert.match(cloud,/profit:\(objectCents-generalCents\)\/100/);
   assert.match(cloud,/checks\.filter\(pending\)/);
   assert.match(cloud,/const summary=scheduleSummary\(project\.id\)/);
   assert.match(cloud,/current=summary\.current\|\|summary\.next/);

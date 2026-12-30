@@ -1,18 +1,26 @@
 /* @fragment 0278 */
-  async function loadCloud() {
-    const data = await api('load');
-    state.projects = (data.projects || []).map(mapProject);
-    state.expenses = (data.expenses || []).map(mapExpense);
-    state.stages = (data.stages || []).map(mapStage);
-    const modules=[['Финансы','finance'],['Команда','masters'],['Задачи и файлы','operations'],['Дизайнеры','designers'],['Заявки','leads'],['База знаний','knowledge']];
-    const results=await Promise.allSettled(modules.map(([,name])=>ensureModule(name,true)));
-    dashboardLoadErrors=results.flatMap((result,index)=>result.status==='rejected'?[modules[index][0]]:[]);
-    save();
-    render();
-    if(dashboardLoadErrors.length)banner(`Не загрузились: ${dashboardLoadErrors.join(', ')}. Остальные данные доступны.`,'error');
-    return data;
+  function resetAccess() {
+    cloudReady=false;
+    document.body.dataset.locked='loading';
+    for(const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
+    $('#app').textContent='Проверяем доступ…';
+    location.reload();
   }
 
+  async function loadCoreCloud() {
+    const data=await api('load');
+    // Do not replace a known-good snapshot with malformed/partial data.
+    if (!data.current_user?.id || !Array.isArray(data.projects) || !Array.isArray(data.expenses) || !Array.isArray(data.stages)) throw new Error('incomplete_load');
+    const projects=data.projects.map(mapProject), expenses=data.expenses.map(mapExpense), stages=data.stages.map(mapStage);
+    // A fresh page discards every previously authorized in-memory module.
+    if (currentUser && (currentUser.id!==data.current_user.id || currentUser.role!==data.current_user.role ||
+      (currentUser.role==='foreman' && state.projects.some(p=>!projects.some(next=>next.id===p.id))))) {
+      resetAccess();
+      return;
+    }
+    currentUser=data.current_user;
+    Object.assign(state,{projects,expenses,stages});
+  }
 
 /* @fragment 1414 */
   function renderFutureModuleCloud(tab) {
@@ -28,15 +36,13 @@
 
 /* @fragment 1488 */
   function renderFallbackCloud() {
-    const moduleByTab={finance:'finance',masters:'masters',designers:'designers',leads:'leads',knowledge:'knowledge'};
-    const moduleName=moduleByTab[state.tab];
-    if(moduleName&&moduleState[moduleName].status!=='loaded'){
-      const entry=moduleState[moduleName];
-      $('#app').innerHTML=`${pageHeader('ADMA',globalTabLabels[state.tab]||'Раздел','Загрузка данных')}<div class="card empty">${entry.status==='error'?'Не удалось загрузить раздел. Повторите попытку.':'Загружаем данные…'}${entry.status==='error'?`<br><button class="btn secondary" id="retryModule">Повторить</button>`:''}</div>`;
-      const retry=document.getElementById('retryModule');if(retry)retry.onclick=()=>ensureModule(moduleName,true).catch(()=>{});
-      if(entry.status==='idle')ensureModule(moduleName).catch(()=>{});
+    const adminPage=['finance','masters','designers','leads','knowledge'].includes(state.tab);
+    const heading=()=>pageHeader('ADMA',globalTabLabels[state.tab]||'Раздел','');
+    if(adminPage && !canManageProjects()) {
+      $('#app').innerHTML=heading()+moduleScreen('◇','Доступ ограничен','Этот раздел доступен владельцу и партнёру. Назначенные вам объекты доступны в разделе «Объекты».');
       return;
     }
+    if(adminPage && sectionLoadGate($('#app'),routeModules(),heading())) return;
     if (state.tab === 'finance') return renderGlobalFinanceCloud();
     if (state.tab === 'masters') return renderMastersCloud();
     if (state.tab === 'designers') return renderDesignersCloud();
@@ -68,7 +74,22 @@
     renderProject = renderProjectCloud;
     renderDue = renderDueCloud;
     const baseRender = render;
-    render = function() { baseRender(); syncAppChrome(); syncRouteHash(); };
+    render = function() {
+      if(!cloudReady) return;
+      const route=routeHash(), names=routeModules();
+      if(renderedRoute!==route) {
+        renderedRoute=route; filtersTouched=false;
+        requestRouteData(names);
+      }
+      viewBehind=false;
+      baseRender(); syncAppChrome(); syncRouteHash(); syncDataStatus();
+    };
+    document.addEventListener('input',e=>{if(e.target.closest('#app'))filtersTouched=true},true);
+    document.addEventListener('change',e=>{if(e.target.closest('#app'))filtersTouched=true},true);
+    window.addEventListener('focus',revalidateVisible);
+    window.addEventListener('online',revalidateVisible);
+    document.addEventListener('visibilitychange',revalidateVisible);
+    bindPayerControl();
     window.addEventListener('hashchange', () => { applyHashRoute(); render(); });
     installProjectHandlers();
     installFinanceHandlers();
@@ -148,25 +169,17 @@
         const auth = await post('telegram-auth', { initData });
         if (!auth.user?.is_active) throw new Error('not_approved');
       }
-      const cloud = await api('load');
-      currentUser = cloud.current_user;
-      state.projects = (cloud.projects || []).map(mapProject);
-      state.expenses = (cloud.expenses || []).map(mapExpense);
-      state.stages = (cloud.stages || []).map(mapStage);
+      await ensureModule('core',true);
       state.project = null;
-      // Web accounts never auto-import another user's local cache.
-      save();
+      // The authenticated cloud response is canonical; optional old cache cleanup
+      // must never turn a successful load/write into a reported server failure.
+      AdmaAuth.clearFinancialCache();
       cloudReady = true;
       installCloudHandlers();
       delete document.body.dataset.locked;
       applyHashRoute();
+      document.getElementById('cloudBanner')?.remove();
       render();
-      banner('Облако подключено · ' + roleLabel(currentUser.role), 'ok');
-      const background=['finance','masters','operations','designers','leads','knowledge'];
-      Promise.allSettled(background.map(name=>ensureModule(name))).then(results=>{
-        dashboardLoadErrors=results.flatMap((result,index)=>result.status==='rejected'?[globalTabLabels[background[index]]||background[index]]:[]);
-        if(dashboardLoadErrors.length)banner(`Не загрузились: ${dashboardLoadErrors.join(', ')}. Остальные данные доступны.`,'error');
-      });
     } catch (e) {
       if (!initData) {
         if (['invalid_session','session_required','not_approved','not_registered'].includes(e.message)) AdmaAuth.forget();

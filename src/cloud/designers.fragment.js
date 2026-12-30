@@ -9,7 +9,7 @@
   const designerPriorityLabels = {low:'Низкий',normal:'Обычный',high:'Высокий'};
   const designerInteractionLabels = {message:'Сообщение',call:'Звонок',meeting:'Встреча',note:'Заметка',other:'Другое'};
 
-  async function loadDesignersCloud(){if(!canManageProjects()){state.designers=[];state.designerInteractions=[];state.designerUsers=[];return}const data=await designersApi('load');state.designers=(data.designers||[]).map(mapDesigner);state.designerInteractions=(data.interactions||[]).map(mapDesignerInteraction);state.designerUsers=data.users||[];if(data.projects)state.projects=(data.projects||[]).map(p=>{const existing=state.projects.find(x=>x.id===p.id);return existing?{...existing,designerId:p.designer_id||''}:mapProject(p)})}
+  async function loadDesignersCloud(){if(!canManageProjects()){state.designers=[];state.designerInteractions=[];state.designerUsers=[];return}const data=await designersApi('load');state.designers=(data.designers||[]).map(mapDesigner);state.designerInteractions=(data.interactions||[]).map(mapDesignerInteraction);state.designerUsers=data.users||[]}
 
 /* @fragment 1431 */
   const designerName=d=>d?.fullName||'Дизайнер';

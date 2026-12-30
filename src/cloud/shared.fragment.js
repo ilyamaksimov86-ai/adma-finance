@@ -101,7 +101,8 @@
     el.style.background = kind === 'error' ? '#fff0f0' : kind === 'ok' ? '#e8f6ee' : '#fff';
     el.style.color = kind === 'error' ? '#a92f2f' : kind === 'ok' ? '#246f4b' : '#333';
     el.textContent = text;
-    if (kind === 'ok') setTimeout(() => el.remove(), 2200);
+    clearTimeout(el._removeTimer);
+    if (kind === 'ok') el._removeTimer=setTimeout(() => el.remove(), 2200);
   }
 
   function post(path, body) {
@@ -119,7 +120,7 @@
         if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false && !data.error) return resolve(data);
         reject(new Error(data.error || `HTTP_${xhr.status}`));
       };
-      xhr.onerror = () => reject(new Error('Ошибка соединения с облаком. Данные формы сохранены.'));
+      xhr.onerror = () => reject(new Error('Связь с облаком прервана. Если вы сохраняли запись, проверьте список перед повтором.'));
       xhr.ontimeout = () => reject(new Error('Сервер не ответил вовремя. Проверьте список расходов перед повторным сохранением.'));
       xhr.send(JSON.stringify(body));
     });

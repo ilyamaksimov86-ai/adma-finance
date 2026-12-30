@@ -1,5 +1,7 @@
 import { requireUser, AuthError } from '../_shared/auth.mjs';
 import { removeStorageObject } from '../_shared/storage-cleanup.mjs';
+import { readAllRows } from '../_shared/paged-query.mjs';
+import { reimbursementDate } from '../_shared/reimbursement.mjs';
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.4";
 
@@ -65,9 +67,13 @@ Deno.serve(async req=>{
     const canAccessProject=async(projectId:string)=>{if(privileged)return true;const ids=await allowedProjectIds();return(ids||[]).includes(projectId)};
 
     if(action==="load"){
-      const ids=await allowedProjectIds();let pq=db.from("projects").select("*").order("created_at",{ascending:true});if(ids)pq=ids.length?pq.in("id",ids):pq.eq("id","00000000-0000-0000-0000-000000000000");const {data:projects,error:pe}=await pq;if(pe)throw pe;
-      let eq=db.from("expenses").select("*,author:app_users!expenses_created_by_fkey(first_name,last_name,telegram_username,web_login)").order("expense_date",{ascending:false});if(ids)eq=ids.length?eq.in("project_id",ids):eq.eq("project_id","00000000-0000-0000-0000-000000000000");const {data:expenses,error:ee}=await eq;if(ee)throw ee;
-      let sq=db.from("project_stages").select("*").order("position",{ascending:true}).order("created_at",{ascending:true});if(ids)sq=ids.length?sq.in("project_id",ids):sq.eq("project_id","00000000-0000-0000-0000-000000000000");const {data:stages,error:se}=await sq;if(se)throw se;
+      const ids=await allowedProjectIds();
+      const scope=(query:any,field:string)=>ids?(ids.length?query.in(field,ids):query.eq(field,"00000000-0000-0000-0000-000000000000")):query;
+      const [projects,expenses,stages]=await Promise.all([
+        readAllRows(first => scope(db.from("projects").select("*", first ? { count: "exact" } : undefined),"id").order("created_at").order("id")),
+        readAllRows(first => scope(db.from("expenses").select("*,author:app_users!expenses_created_by_fkey(first_name,last_name,telegram_username,web_login)", first ? { count: "exact" } : undefined),"project_id").order("expense_date",{ascending:false}).order("id")),
+        readAllRows(first => scope(db.from("project_stages").select("*", first ? { count: "exact" } : undefined),"project_id").order("position").order("created_at").order("id")),
+      ]);
       return json({ok:true,role:user.role,current_user:user,projects,expenses,stages});
     }
 
@@ -136,13 +142,13 @@ Deno.serve(async req=>{
       const e=body.expense||{};if(!e.project_id||!(await canAccessProject(e.project_id)))return json({error:"forbidden"},403);const amount=Number(e.amount||0);if(!Number.isFinite(amount)||amount<=0)return json({error:"amount_must_be_positive"},400);const paidBy=e.paid_by==="client"?"client":"adma";const reimbursementRequired=paidBy==="adma"&&!!e.reimbursement_required;const reimbursed=reimbursementRequired&&!!e.reimbursed;const {data,error}=await db.from("expenses").insert({project_id:e.project_id,amount,expense_date:e.expense_date,category:e.category||"Прочее",supplier:e.supplier||null,paid_by:paidBy,reimbursement_required:reimbursementRequired,reimbursed,reimbursed_at:reimbursed?new Date().toISOString():null,comment:e.comment||null,receipt_path:e.receipt_path||null,created_by:user.id}).select("*").single();if(error)throw error;return json({ok:true,expense:data});
     }
     if(action==="update_expense"){
-      const e=body.expense||{};if(!e.id)return json({error:"id_required"},400);const {data:old,error:oldErr}=await db.from("expenses").select("project_id,receipt_path,paid_by,reimbursement_required,reimbursed").eq("id",e.id).single();if(oldErr)throw oldErr;if(!(await canAccessProject(old.project_id)))return json({error:"forbidden"},403);if(e.project_id&&!(await canAccessProject(e.project_id)))return json({error:"forbidden"},403);
+      const e=body.expense||{};if(!e.id)return json({error:"id_required"},400);const {data:old,error:oldErr}=await db.from("expenses").select("project_id,receipt_path,paid_by,reimbursement_required,reimbursed,reimbursed_at").eq("id",e.id).single();if(oldErr)throw oldErr;if(!(await canAccessProject(old.project_id)))return json({error:"forbidden"},403);if(e.project_id&&!(await canAccessProject(e.project_id)))return json({error:"forbidden"},403);
       const patch:any={updated_at:new Date().toISOString()};for(const k of ["project_id","amount","expense_date","category","supplier","paid_by","reimbursement_required","reimbursed","comment","receipt_path"])if(k in e)patch[k]=e[k];if("amount" in patch){patch.amount=Number(patch.amount);if(!Number.isFinite(patch.amount)||patch.amount<=0)return json({error:"amount_must_be_positive"},400)}
-      const finalPaidBy=("paid_by" in patch?(patch.paid_by==="client"?"client":"adma"):old.paid_by);patch.paid_by=finalPaidBy;const requestedReq=("reimbursement_required" in patch?!!patch.reimbursement_required:!!old.reimbursement_required);const finalReq=finalPaidBy==="adma"&&requestedReq;patch.reimbursement_required=finalReq;const requestedReimb=("reimbursed" in patch?!!patch.reimbursed:!!old.reimbursed);const finalReimb=finalReq&&requestedReimb;patch.reimbursed=finalReimb;patch.reimbursed_at=finalReimb?new Date().toISOString():null;
+      const finalPaidBy=("paid_by" in patch?(patch.paid_by==="client"?"client":"adma"):old.paid_by);patch.paid_by=finalPaidBy;const requestedReq=("reimbursement_required" in patch?!!patch.reimbursement_required:!!old.reimbursement_required);const finalReq=finalPaidBy==="adma"&&requestedReq;patch.reimbursement_required=finalReq;const requestedReimb=("reimbursed" in patch?!!patch.reimbursed:!!old.reimbursed);const finalReimb=finalReq&&requestedReimb;patch.reimbursed=finalReimb;patch.reimbursed_at=reimbursementDate(old,finalReimb,patch.updated_at);
       const {data,error}=await db.from("expenses").update(patch).eq("id",e.id).select("*").single();if(error)throw error;const cleanup_pending=old.receipt_path&&("receipt_path" in patch)&&old.receipt_path!==patch.receipt_path?await removeStorageObject(db,"receipts",old.receipt_path):false;return json({ok:true,expense:data,cleanup_pending});
     }
     if(action==="mark_reimbursed"){
-      const id=String(body.id||"");const {data:old,error:oldErr}=await db.from("expenses").select("project_id,paid_by,reimbursement_required").eq("id",id).single();if(oldErr)throw oldErr;if(!(await canAccessProject(old.project_id)))return json({error:"forbidden"},403);if(old.paid_by!=="adma"||!old.reimbursement_required)return json({error:"not_reimbursable"},400);const {data,error}=await db.from("expenses").update({reimbursed:true,reimbursed_at:new Date().toISOString(),updated_at:new Date().toISOString()}).eq("id",id).select("*").single();if(error)throw error;return json({ok:true,expense:data});
+      const id=String(body.id||"");const {data:old,error:oldErr}=await db.from("expenses").select("project_id,paid_by,reimbursement_required,reimbursed,reimbursed_at").eq("id",id).single();if(oldErr)throw oldErr;if(!(await canAccessProject(old.project_id)))return json({error:"forbidden"},403);if(old.paid_by!=="adma"||!old.reimbursement_required)return json({error:"not_reimbursable"},400);const now=new Date().toISOString();const {data,error}=await db.from("expenses").update({reimbursed:true,reimbursed_at:reimbursementDate(old,true,now),updated_at:now}).eq("id",id).select("*").single();if(error)throw error;return json({ok:true,expense:data});
     }
     if(action==="delete_expense"){
       const id=String(body.id||"");const {data:old,error:oldErr}=await db.from("expenses").select("project_id,receipt_path").eq("id",id).single();if(oldErr)throw oldErr;if(!(await canAccessProject(old.project_id)))return json({error:"forbidden"},403);const {error}=await db.from("expenses").delete().eq("id",id);if(error)throw error;const cleanup_pending=await removeStorageObject(db,"receipts",old.receipt_path);return json({ok:true,cleanup_pending});

@@ -1,4 +1,5 @@
 import { requireUser, AuthError } from '../_shared/auth.mjs';
+import { readAllRows } from '../_shared/paged-query.mjs';
 import { removeStorageObject } from '../_shared/storage-cleanup.mjs';
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.57.4";
@@ -39,19 +40,16 @@ Deno.serve(async req=>{
     if(user.role!=='owner'&&user.role!=='partner')return json({error:'forbidden'},403);
     const action=String(body?.action||'load');
     const removeFile=(path:any)=>removeStorageObject(db,'finance-documents',path);
-    const recalcAct=async(actId:string)=>{const [{data:act,error:ae},{data:payments,error:pe}]=await Promise.all([db.from('finance_acts').select('amount,status').eq('id',actId).single(),db.from('finance_act_payments').select('amount').eq('act_id',actId)]);if(ae)throw ae;if(pe)throw pe;const paid=(payments||[]).reduce((s:number,x:any)=>s+Number(x.amount||0),0);let status=act.status;if(paid>=Number(act.amount)&&Number(act.amount)>0)status='paid';else if(paid>0)status='partially_paid';else if(status==='paid'||status==='partially_paid')status='signed';const {error}=await db.from('finance_acts').update({status,updated_at:new Date().toISOString()}).eq('id',actId);if(error)throw error};
-    const recalcWaybill=async(waybillId:string)=>{const [{data:w,error:we},{data:payments,error:pe}]=await Promise.all([db.from('finance_waybills').select('amount,status').eq('id',waybillId).single(),db.from('finance_waybill_payments').select('amount').eq('waybill_id',waybillId)]);if(we)throw we;if(pe)throw pe;if(w.status==='closed')return;const paid=(payments||[]).reduce((s:number,x:any)=>s+Number(x.amount||0),0);const status=paid>=Number(w.amount)&&Number(w.amount)>0?'paid':paid>0?'partially_paid':w.status==='paid'||w.status==='partially_paid'?'sent':w.status;const {error}=await db.from('finance_waybills').update({status,updated_at:new Date().toISOString()}).eq('id',waybillId);if(error)throw error};
-
     if(action==='load'){
-      const [ar,acr,apr,wr,wpr,cer]=await Promise.all([
-        db.from('finance_acts').select('*').order('act_date',{ascending:false}),
-        db.from('finance_act_costs').select('*').order('cost_date',{ascending:false}),
-        db.from('finance_act_payments').select('*').order('payment_date',{ascending:false}),
-        db.from('finance_waybills').select('*').order('waybill_date',{ascending:false}),
-        db.from('finance_waybill_payments').select('*').order('payment_date',{ascending:false}),
-        db.from('company_expenses').select('*,author:app_users!company_expenses_created_by_fkey(first_name,last_name,telegram_username,web_login)').order('expense_date',{ascending:false}),
-      ]);for(const r of [ar,acr,apr,wr,wpr,cer])if(r.error)throw r.error;
-      return json({ok:true,acts:ar.data||[],act_costs:acr.data||[],act_payments:apr.data||[],waybills:wr.data||[],waybill_payments:wpr.data||[],company_expenses:cer.data||[]});
+      const [acts,act_costs,act_payments,waybills,waybill_payments,company_expenses]=await Promise.all([
+        readAllRows(first=>db.from('finance_acts').select('*',first?{count:'exact'}:undefined).order('act_date',{ascending:false}).order('id')),
+        readAllRows(first=>db.from('finance_act_costs').select('*',first?{count:'exact'}:undefined).order('cost_date',{ascending:false}).order('id')),
+        readAllRows(first=>db.from('finance_act_payments').select('*',first?{count:'exact'}:undefined).order('payment_date',{ascending:false}).order('id')),
+        readAllRows(first=>db.from('finance_waybills').select('*',first?{count:'exact'}:undefined).order('waybill_date',{ascending:false}).order('id')),
+        readAllRows(first=>db.from('finance_waybill_payments').select('*',first?{count:'exact'}:undefined).order('payment_date',{ascending:false}).order('id')),
+        readAllRows(first=>db.from('company_expenses').select('*,author:app_users!company_expenses_created_by_fkey(first_name,last_name,telegram_username,web_login)',first?{count:'exact'}:undefined).order('expense_date',{ascending:false}).order('id')),
+      ]);
+      return json({ok:true,acts,act_costs,act_payments,waybills,waybill_payments,company_expenses});
     }
     if(action==='get_file_url'){
       const kind=String(body.kind||''),table=kind==='act'?'finance_acts':kind==='waybill'?'finance_waybills':kind==='company_expense'?'company_expenses':'';if(!table)throw new Error('invalid_file_kind');
@@ -66,11 +64,33 @@ Deno.serve(async req=>{
     if(action==='delete_act'){
       const actId=id(body.id);const {data:old,error:oe}=await db.from('finance_acts').select('file_path').eq('id',actId).single();if(oe)throw oe;const {error}=await db.from('finance_acts').delete().eq('id',actId);if(error)throw error;const cleanup_pending=await removeFile(old.file_path);return json({ok:true,cleanup_pending});
     }
-    if(action==='add_act_cost'||action==='add_act_payment'){
-      const actId=id(body.act_id),isCost=action==='add_act_cost';const row=isCost?{act_id:actId,cost_date:date(body.date),amount:amount(body.amount),description:text(body.comment,1000),created_by:user.id}:{act_id:actId,payment_date:date(body.date),amount:amount(body.amount),comment:text(body.comment,1000),created_by:user.id};const {data,error}=await db.from(isCost?'finance_act_costs':'finance_act_payments').insert(row).select('*').single();if(error)throw error;if(!isCost)await recalcAct(actId);return json({ok:true,item:data});
+    if(action==='add_act_cost'){
+      const row={act_id:id(body.act_id),cost_date:date(body.date),amount:amount(body.amount),description:text(body.comment,1000),created_by:user.id};
+      const {data,error}=await db.from('finance_act_costs').insert(row).select('*').single();
+      if(error)throw error;return json({ok:true,item:data});
     }
-    if(action==='delete_act_cost'||action==='delete_act_payment'){
-      const isCost=action==='delete_act_cost',table=isCost?'finance_act_costs':'finance_act_payments';const {data:old,error:oe}=await db.from(table).select('act_id').eq('id',id(body.id)).single();if(oe)throw oe;const {error}=await db.from(table).delete().eq('id',id(body.id));if(error)throw error;if(!isCost)await recalcAct(old.act_id);return json({ok:true});
+    if(action==='delete_act_cost'){
+      const {error}=await db.from('finance_act_costs').delete().eq('id',id(body.id)).select('id').single();
+      if(error)throw error;return json({ok:true});
+    }
+    if(action==='add_act_payment'||action==='add_waybill_payment'){
+      const kind=action==='add_act_payment'?'act':'waybill';
+      const {data,error}=await db.rpc('finance_add_payment',{
+        p_kind:kind,p_document_id:id(body[kind+'_id']),p_date:date(body.date),p_amount:amount(body.amount),
+        p_comment:text(body.comment,1000),p_actor_id:user.id,p_operation_id:body.operation_id==null?null:id(body.operation_id),
+      });
+      if(error){
+        if(error.message==='operation_conflict'||error.message==='operation_deleted')return json({error:error.message},409);
+        if(error.message==='document_not_found')return json({error:error.message},404);
+        if(error.message==='invalid_payment')return json({error:'invalid_amount'},400);
+        throw error;
+      }
+      return json({ok:true,item:data.item,status:data.status});
+    }
+    if(action==='delete_act_payment'||action==='delete_waybill_payment'){
+      const kind=action==='delete_act_payment'?'act':'waybill';
+      const {data,error}=await db.rpc('finance_delete_payment',{p_kind:kind,p_payment_id:id(body.id)});
+      if(error)throw error;return json({ok:true,status:data.status});
     }
     if(action==='save_waybill'){
       const value=waybillInput(body.waybill);let data,error;
@@ -80,12 +100,6 @@ Deno.serve(async req=>{
     }
     if(action==='delete_waybill'){
       const waybillId=id(body.id);const {data:old,error:oe}=await db.from('finance_waybills').select('file_path').eq('id',waybillId).single();if(oe)throw oe;const {error}=await db.from('finance_waybills').delete().eq('id',waybillId);if(error)throw error;const cleanup_pending=await removeFile(old.file_path);return json({ok:true,cleanup_pending});
-    }
-    if(action==='add_waybill_payment'){
-      const waybillId=id(body.waybill_id);const {data,error}=await db.from('finance_waybill_payments').insert({waybill_id:waybillId,payment_date:date(body.date),amount:amount(body.amount),comment:text(body.comment,1000),created_by:user.id}).select('*').single();if(error)throw error;await recalcWaybill(waybillId);return json({ok:true,item:data});
-    }
-    if(action==='delete_waybill_payment'){
-      const itemId=id(body.id);const {data:old,error:oe}=await db.from('finance_waybill_payments').select('waybill_id').eq('id',itemId).single();if(oe)throw oe;const {error}=await db.from('finance_waybill_payments').delete().eq('id',itemId);if(error)throw error;await recalcWaybill(old.waybill_id);return json({ok:true});
     }
     if(action==='save_company_expense'){
       const value=companyInput(body.expense);let data,error;

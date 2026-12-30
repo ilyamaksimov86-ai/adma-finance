@@ -56,13 +56,13 @@
         "save_act": { "request": ["act"], "response": ["ok", "act"] },
         "delete_act": { "request": ["id"], "response": ["ok", "cleanup_pending?"] },
         "add_act_cost": { "request": ["act_id", "date", "amount"], "response": ["ok", "item"] },
-        "add_act_payment": { "request": ["act_id", "date", "amount"], "response": ["ok", "item"] },
+        "add_act_payment": { "request": ["act_id", "date", "amount", "operation_id?"], "response": ["ok", "item", "status"], "idempotency": "Optional UUID per logical payment. Identical retries return the same item; changed or deleted operations return HTTP 409." },
         "delete_act_cost": { "request": ["id"], "response": ["ok"] },
-        "delete_act_payment": { "request": ["id"], "response": ["ok"] },
+        "delete_act_payment": { "request": ["id"], "response": ["ok", "status"], "idempotency": "Already absent returns ok with null status." },
         "save_waybill": { "request": ["waybill"], "response": ["ok", "waybill"] },
         "delete_waybill": { "request": ["id"], "response": ["ok", "cleanup_pending?"] },
-        "add_waybill_payment": { "request": ["waybill_id", "date", "amount"], "response": ["ok", "item"] },
-        "delete_waybill_payment": { "request": ["id"], "response": ["ok"] },
+        "add_waybill_payment": { "request": ["waybill_id", "date", "amount", "operation_id?"], "response": ["ok", "item", "status"], "idempotency": "Optional UUID per logical payment. Identical retries return the same item; changed or deleted operations return HTTP 409." },
+        "delete_waybill_payment": { "request": ["id"], "response": ["ok", "status"], "idempotency": "Already absent returns ok with null status." },
         "save_company_expense": { "request": ["expense"], "response": ["ok", "expense"] },
         "delete_company_expense": { "request": ["id"], "response": ["ok", "cleanup_pending?"] }
       }
@@ -124,6 +124,6 @@
     "finance-file-upload": { "transport": "multipart", "request": ["auth credentials", "entity", "file"], "response": ["ok", "path", "url"] },
     "project-file-upload": { "transport": "multipart", "request": ["auth credentials", "project_id", "kind", "file"], "response": ["ok", "record"] },
     "knowledge-file-upload": { "transport": "multipart", "request": ["auth credentials", "entity", "entity_id", "file"], "response": ["ok", "attachment"] },
-    "reimbursement-pdf": { "transport": "json-or-text", "request": ["auth credentials", "project_id", "expense_ids?"], "response": ["PDF binary"] }
+    "reimbursement-pdf": { "transport": "multipart", "request": ["auth credentials", "expense_ids?"], "response": ["ok", "url", "count", "total", "filename"] }
   }
 }
